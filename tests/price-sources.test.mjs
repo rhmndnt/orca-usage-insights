@@ -489,3 +489,18 @@ test('Gemini prompt-size tiers keep the sizes that are catalog bands and drop th
   assert.deepEqual(errors, []);
   assert.deepEqual(entries[0].tiers.map((t) => t.above), [128000]);
 });
+
+test('a Gemini row without a cache-read rate is incomplete, only the missing cache write is free', () => {
+  const { entries, errors } = parseLiteLLM({
+    'gemini/gemini-4-gap': { litellm_provider: 'gemini', input_cost_per_token: 1e-6, output_cost_per_token: 1e-5 },
+  }, { asOf: ASOF });
+  assert.deepEqual(entries, []);
+  assert.deepEqual(errors, [{ id: 'gemini-4-gap', provider: 'google', reason: 'missing cacheRead' }]);
+
+  const dev = parseModelsDev({ google: { models: { 'gemini-4-gap': { cost: { input: 1, output: 10 } } } } }, { asOf: ASOF });
+  assert.deepEqual(dev.entries, []);
+  assert.deepEqual(dev.errors, [{ id: 'gemini-4-gap', provider: 'google', reason: 'missing cacheRead' }]);
+
+  const ok = parseModelsDev({ google: { models: { 'gemini-4-ok': { cost: { input: 1, output: 10, cache_read: 0.1 } } } } }, { asOf: ASOF });
+  assert.deepEqual(rates(byId(ok.entries)['gemini-4-ok']), { input: 1, output: 10, cacheRead: 0.1, cacheWrite: { default: 0 } });
+});
