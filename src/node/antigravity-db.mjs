@@ -5,9 +5,11 @@
 import os from 'node:os';
 import { RecordTable } from '../core/table.mjs';
 import { bytesField, numberField, readFields, stringField } from './antigravity-proto.mjs';
-import { homeDir, pathFor } from './paths.mjs';
+import { homeDir, orcaUserData, pathFor } from './paths.mjs';
 
 const MIN_YEAR = 2020;
+// Orca's chat folders for Antigravity: `antigravity-chat`, `antigravity-agy-chat`.
+const ORCA_CHAT_HOME = /^antigravity(-.+)?-chat$/;
 const CONVERSATION_DB = /^(.+)\.db$/;
 // Older Antigravity versions wrote a conversation as one encrypted `<id>.pb` file. It cannot be read.
 const ENCRYPTED_CONVERSATION = /^.+\.pb$/;
@@ -16,12 +18,13 @@ const FORMAT_DRIFT = /not a database|no such (table|column)|malformed database s
 // The base model name never carries an effort suffix; this only guards against one appearing.
 const EFFORT_SUFFIX = /-(minimal|low|medium|high|xhigh)$/;
 
-// `{ dir, conversations, dbs, pbCount, missing }`: the IDE data folder and its conversation databases. Only
-// regular `<id>.db` files count: WAL and shared-memory files, `.meta` files and `subagents/` are other things
-// that live next to them. The encrypted `.pb` conversations are only counted, so the gap shows.
-export async function findAntigravityConversations({ fs, platform = process.platform, env = process.env, home = os.homedir() } = {}) {
+// `{ dir, conversations, dbs, pbCount, missing }`: one data folder (`dir`, the IDE's by default) and its
+// conversation databases. Only regular `<id>.db` files count: WAL and shared-memory files, `.meta` files and
+// `subagents/` are other things that live next to them. The encrypted `.pb` conversations are only counted,
+// so the gap shows.
+export async function findAntigravityConversations({ fs, platform = process.platform, env = process.env, home = os.homedir(), dir: given } = {}) {
   const p = pathFor(platform);
-  const dir = p.join(homeDir({ platform, env, home }), '.gemini', 'antigravity');
+  const dir = given ?? p.join(homeDir({ platform, env, home }), '.gemini', 'antigravity');
   const conversations = p.join(dir, 'conversations');
   let entries;
   try {
@@ -38,6 +41,43 @@ export async function findAntigravityConversations({ fs, platform = process.plat
     .sort((a, b) => a.name.localeCompare(b.name))
     .map((entry) => ({ path: p.join(conversations, entry.name), id: entry.id }));
   return { dir, conversations, dbs, pbCount, missing: false };
+}
+
+// Every Antigravity data folder on this machine that counts as a source: the IDE's and the CLI's under
+// `.gemini`, and each Orca Antigravity chat home (`antigravity-acp` inside each `antigravity-*-chat` folder of
+// Orca's user data). The one qualification rule lives here: a folder is a source only when its
+// `conversations` folder holds at least one conversation database. Folders with only encrypted `.pb`
+// conversations (old IDE and backup folders), with none, or that do not exist are not sources.
+// `{ folders: [{ dir, source, conversations, dbs }], problems: [{ path, code }] }`; `problems` are folders
+// that exist but could not be listed.
+export async function findAntigravityFolders({ fs, platform = process.platform, env = process.env, home = os.homedir() } = {}) {
+  const p = pathFor(platform);
+  const gemini = p.join(homeDir({ platform, env, home }), '.gemini');
+  const candidates = [
+    { dir: p.join(gemini, 'antigravity'), source: 'default' },
+    { dir: p.join(gemini, 'antigravity-cli'), source: 'default' },
+  ];
+  const problems = [];
+  const userData = orcaUserData({ platform, env, home });
+  try {
+    const entries = await fs.readdir(userData, { withFileTypes: true });
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (!(entry.isDirectory() || entry.isSymbolicLink()) || !ORCA_CHAT_HOME.test(entry.name)) continue;
+      candidates.push({ dir: p.join(userData, entry.name, 'antigravity-acp'), source: 'orca' });
+    }
+  } catch (error) {
+    if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') problems.push({ path: userData, code: error?.code ?? 'error' });
+  }
+  const folders = [];
+  for (const { dir, source } of candidates) {
+    try {
+      const found = await findAntigravityConversations({ fs, platform, dir });
+      if (found.dbs.length > 0) folders.push({ ...found, source });
+    } catch (error) {
+      problems.push({ path: dir, code: error?.code ?? 'error' });
+    }
+  }
+  return { folders, problems };
 }
 
 // Stat key for a conversation database plus its WAL file, which can hold the newest turns. Null when the

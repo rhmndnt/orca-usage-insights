@@ -30,7 +30,7 @@ Needs Orca 1.4.248 or newer.
 
 ## What you get
 
-The panel reads your Claude Code and Codex transcripts, plus the local OpenCode database and the Antigravity IDE's conversations, and turns them into:
+The panel reads your Claude Code and Codex transcripts, plus the local OpenCode database and the conversations of Antigravity (the IDE, the CLI and Orca's Antigravity chat), and turns them into:
 
 * **Totals** for today, 7 days, 30 days, 90 days, everything or dates you pick: tokens, estimated cost, today, cache hit rate, sessions and your streak.
 * **Daily charts** of tokens or cost, per token type and per provider.
@@ -157,7 +157,7 @@ The first open after updating from 1.1.0 reads everything once, like a first ins
 
 Your transcripts stay on your machines. The plugin makes no network requests of its own, with two exceptions you start yourself: the SSH connections you add, and **Sync prices**, which downloads the public price lists from `raw.githubusercontent.com` (LiteLLM) and `models.dev` when you click it. Nothing about your usage is sent with those requests.
 
-**What it reads:** your Claude Code and Codex transcripts, including Codex's compressed `.jsonl.zst` files, your local OpenCode SQLite database, and the Antigravity IDE's conversation databases (`~/.gemini/antigravity/conversations`, opened read-only). Breakdown does not read OpenCode yet, so its spend shows under **Not analysed**.
+**What it reads:** your Claude Code and Codex transcripts, including Codex's compressed `.jsonl.zst` files, your local OpenCode SQLite database, and Antigravity's conversation databases (`~/.gemini/antigravity`, `~/.gemini/antigravity-cli` and each Orca Antigravity chat home, opened read-only). Breakdown does not read OpenCode yet, so its spend shows under **Not analysed**.
 
 **What it keeps** in its cache folder, so later opens are fast:
 

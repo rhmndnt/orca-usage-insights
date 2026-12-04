@@ -1,12 +1,12 @@
 // Antigravity as a source of usage records, built the way OpenCode's is (opencode-source.mjs): the unit is a
 // database, here one per conversation. Stat first, read only databases that changed, keep each conversation's
 // table across restarts in the source's own cache file. The scanner calls scan() once per run.
-// This slice reads the IDE's data folder as one source; more folders add their own entries to `folders`.
+// Every data folder (IDE, CLI, each Orca chat home) is its own source with its own status.
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import { decodeTable, encodeTable } from '../core/table-codec.mjs';
 import { NameDict } from '../core/table.mjs';
-import { antigravityKey, findAntigravityConversations, loadSqlite, readAntigravityConversation } from './antigravity-db.mjs';
+import { antigravityKey, findAntigravityFolders, loadSqlite, readAntigravityConversation } from './antigravity-db.mjs';
 import { isTurnedOff, pathFor } from './paths.mjs';
 
 const CACHE_VERSION = 1;
@@ -27,40 +27,52 @@ export function createAntigravitySource({
 
   return { scan, flush, reset };
 
-  // `{ sources, folders, files, errors, changed }`. A machine without an Antigravity folder has no folder entry.
-  // `disabled` is the turned-off list from settings; a turned-off folder keeps its tables in memory, so
-  // turning it on again reads nothing that did not change.
+  // `{ sources, folders, files, errors, changed }`. Each data folder that holds conversation databases is one
+  // entry in `folders` (see findAntigravityFolders); a machine without any has none.
+  // `disabled` is the turned-off list from settings, matched against each folder's own path. A turned-off
+  // folder keeps its tables in memory, so turning it on again reads nothing that did not change.
   async function scan({ disabled = [] } = {}) {
     const out = { sources: [], folders: [], files: 0, errors: 0, changed: false };
-    let found;
-    try {
-      found = await findAntigravityConversations({ fs, platform, env, home });
-    } catch (error) {
+    const { folders, problems } = await findAntigravityFolders({ fs, platform, env, home });
+    for (const problem of problems) {
       out.errors++;
-      out.folders.push(folder({ path: 'antigravity', state: 'warning', message: `Cannot list Antigravity data (${error?.code ?? 'error'})` }));
-      return out;
+      out.folders.push(folder({ path: problem.path, state: 'warning', message: `Cannot list Antigravity data (${problem.code})` }));
     }
-    if (found.missing) return out;
+    if (folders.length === 0) return out;
     // Loaded once a data folder exists, so a machine without Antigravity never opens the cache file.
     if (!loaded) {
       loaded = true;
       await loadCache();
     }
-    if (isTurnedOff(found.dir, disabled, platform)) {
-      out.folders.push(folder({ path: found.dir, state: 'off' }));
-      return out;
-    }
     const seen = new Set();
+    for (const found of folders) {
+      for (const db of found.dbs) seen.add(db.path); // a turned-off folder keeps its tables
+      if (isTurnedOff(found.dir, disabled, platform)) {
+        out.folders.push(folder({ path: found.dir, source: found.source, state: 'off' }));
+        continue;
+      }
+      await scanFolder(found, out);
+    }
+    for (const path of [...dbs.keys()]) {
+      if (seen.has(path)) continue;
+      dbs.delete(path);
+      out.changed = dirty = true;
+    }
+    return out;
+  }
+
+  // Reads one data folder's conversations into `out` and adds the folder's own status.
+  async function scanFolder(found, out) {
+    let files = 0;
     let records = 0;
     let latest = -Infinity;
-    let state = found.dbs.length === 0 ? 'empty' : 'ok';
+    let state = 'ok';
     const notes = [];
     const warn = (text) => {
       state = 'warning';
       if (!notes.includes(text)) notes.unshift(text);
     };
     for (const db of found.dbs) {
-      seen.add(db.path);
       let key;
       try {
         key = await antigravityKey({ fs, path: db.path });
@@ -97,27 +109,23 @@ export function createAntigravitySource({
       // On a transient read failure the last good table stays, so usage never flickers out of the totals.
       if (!entry) continue;
       out.sources.push({ id: db.path, table: entry.table });
-      out.files++;
+      files++;
       records += entry.table.length;
       if (entry.latest > latest) latest = entry.latest;
     }
-    for (const path of [...dbs.keys()]) {
-      if (seen.has(path)) continue;
-      dbs.delete(path);
-      out.changed = dirty = true;
-    }
+    out.files += files;
     if (found.pbCount > 0) {
       notes.push(`${found.pbCount} older ${found.pbCount === 1 ? 'conversation is' : 'conversations are'} encrypted and can't be read`);
     }
     out.folders.push(folder({
       path: found.dir,
+      source: found.source,
       state,
-      files: out.files,
+      files,
       records,
       latestRecordAt: latest > -Infinity ? new Date(latest).toISOString() : null,
       message: notes.join(' · ') || null,
     }));
-    return out;
   }
 
   function reset() {
@@ -167,8 +175,8 @@ export function createAntigravitySource({
   }
 }
 
-function folder({ path, state, files = 0, records = 0, latestRecordAt = null, message = null }) {
-  return { path, kind: 'antigravity', source: 'default', state, files, records, latestRecordAt, ...(message ? { message } : {}) };
+function folder({ path, source = 'default', state, files = 0, records = 0, latestRecordAt = null, message = null }) {
+  return { path, kind: 'antigravity', source, state, files, records, latestRecordAt, ...(message ? { message } : {}) };
 }
 
 function maxMs(table) {
