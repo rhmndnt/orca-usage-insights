@@ -210,6 +210,9 @@ test('parseModelsDev reads per-1M rates and tiers with no 1-hour write', () => {
     'claude-haiku-5-5',
     'claude-opus-5-5',
     'claude-sonnet-5-5',
+    'gemini-2.5-pro',
+    'gemini-4-carbon',
+    'gemini-4-neon',
     'gpt-6-luna',
     'gpt-6-sol',
   ]);
@@ -349,13 +352,29 @@ test('inBundleScope admits every Anthropic model and only GPT-5.6 and GPT-6 Open
   assert.equal(inBundleScope({ id: 'gpt-4o', provider: 'openai' }), false);
 });
 
-test('bundledSubset of the LiteLLM fixture keeps the six trimmed bundle models', () => {
+test('inBundleScope admits current Gemini models and excludes older ones and other Google models', () => {
+  assert.equal(inBundleScope({ id: 'gemini-4-carbon', provider: 'google' }), true);
+  assert.equal(inBundleScope({ id: 'gemini-3.1-pro-preview', provider: 'google' }), true);
+  assert.equal(inBundleScope({ id: 'gemini-2.5-pro', provider: 'google' }), false);
+  assert.equal(inBundleScope({ id: 'gemini-1.5-flash', provider: 'google' }), false);
+  assert.equal(inBundleScope({ id: 'gemini-embedding-001', provider: 'google' }), false);
+  assert.equal(inBundleScope({ id: 'gemma-4-27b', provider: 'google' }), false);
+  // Speech, live-audio, image and embedding models are not text agent models.
+  for (const id of ['gemini-4-live', 'gemini-3.1-flash-live-preview', 'gemini-3.8-flash-tts', 'gemini-3.5-transcribe',
+    'gemini-3.5-live-translate-preview', 'gemini-3-pro-image-preview', 'gemini-3.1-flash-image']) {
+    assert.equal(inBundleScope({ id, provider: 'google' }), false, id);
+  }
+});
+
+test('bundledSubset of the LiteLLM fixture keeps the trimmed bundle models, Gemini included', () => {
   const { entries } = parseLiteLLM(litellm, { asOf: ASOF });
   assert.deepEqual(bundledSubset(entries).map((e) => e.id), [
     'claude-fable-5-2',
     'claude-haiku-5-5',
     'claude-opus-5-5',
     'claude-sonnet-5-5',
+    'gemini-4-carbon',
+    'gemini-4-neon',
     'gpt-6-luna',
     'gpt-6-sol',
   ]);
@@ -393,4 +412,95 @@ test('bundledSubset drops a dated id whose undated id has equal rates and keeps 
     'claude-sonnet-5-5',
     'gpt-6-sol',
   ]);
+});
+
+test('parseLiteLLM reads Gemini entries under Google with plain ids and per-1M rates', () => {
+  const { entries, errors } = parseLiteLLM(litellm, { asOf: ASOF });
+  const m = byId(entries);
+  // The Gemini API row (key gemini/<id>) wins over the Vertex row for the same model.
+  assert.deepEqual(m['gemini-4-carbon'], {
+    id: 'gemini-4-carbon',
+    provider: 'google',
+    aliases: [],
+    input: 2,
+    output: 12,
+    cacheRead: 0.2,
+    cacheWrite: { default: 0 },
+    tiers: [{ above: 200000, input: 4, output: 18, cacheRead: 0.4, cacheWrite: { default: 0 } }],
+    contextWindow: null,
+    source: 'litellm',
+    asOf: ASOF,
+  });
+  // A Vertex-only model is read from its plain key. Prefixed keys (gemini/, vertex_ai/) never leak into ids.
+  assert.deepEqual(rates(m['gemini-4-neon']), { input: 0.3, output: 2.5, cacheRead: 0.03, cacheWrite: { default: 0 } });
+  assert.deepEqual(Object.keys(m).filter((id) => id.includes('/')), []);
+  assert.deepEqual(errors.filter((e) => e.provider === 'google'), []);
+});
+
+test('parseModelsDev reads google entries with plain ids and no cache-write charge', () => {
+  const { entries, errors } = parseModelsDev(modelsDev, { asOf: ASOF });
+  assert.deepEqual(errors, []);
+  const m = byId(entries);
+  assert.deepEqual(m['gemini-4-carbon'], {
+    id: 'gemini-4-carbon',
+    provider: 'google',
+    aliases: [],
+    input: 2,
+    output: 12,
+    cacheRead: 0.2,
+    cacheWrite: { default: 0 },
+    tiers: [{ above: 200000, input: 4, output: 18, cacheRead: 0.4, cacheWrite: { default: 0 } }],
+    contextWindow: null,
+    source: 'manual',
+    asOf: ASOF,
+  });
+  assert.deepEqual(rates(m['gemini-4-neon']), { input: 0.3, output: 2.5, cacheRead: 0.03, cacheWrite: { default: 0 } });
+});
+
+test('Gemini base rates and tiers agree between LiteLLM and models.dev', () => {
+  const lite = byId(parseLiteLLM(litellm, { asOf: ASOF }).entries);
+  const dev = byId(parseModelsDev(modelsDev, { asOf: ASOF }).entries);
+  for (const id of ['gemini-4-carbon', 'gemini-4-neon', 'gemini-2.5-pro']) {
+    assert.deepEqual(rates(dev[id]), rates(lite[id]), id);
+    assert.deepEqual(dev[id].tiers, lite[id].tiers, id);
+  }
+});
+
+test('Gemini prompt-size tiers keep the sizes that are catalog bands and drop the rest', () => {
+  const lite = byId(parseLiteLLM(litellm, { asOf: ASOF }).entries);
+  assert.deepEqual(lite['gemini-4-carbon'].tiers.map((t) => t.above), [200000]);
+  // The fixture lists gemini-4-neon with a tier above 150k tokens, which is not a band.
+  assert.equal(lite['gemini-4-neon'].tiers, undefined);
+
+  const { entries, errors } = parseLiteLLM({
+    'gemini/gemini-4-test': {
+      litellm_provider: 'gemini',
+      input_cost_per_token: 0.000001,
+      output_cost_per_token: 0.00001,
+      cache_read_input_token_cost: 1e-7,
+      input_cost_per_token_above_128k_tokens: 0.000002,
+      output_cost_per_token_above_128k_tokens: 0.00002,
+      cache_read_input_token_cost_above_128k_tokens: 2e-7,
+      input_cost_per_token_above_150k_tokens: 0.000003,
+      output_cost_per_token_above_150k_tokens: 0.00003,
+      cache_read_input_token_cost_above_150k_tokens: 3e-7,
+    },
+  }, { asOf: ASOF });
+  assert.deepEqual(errors, []);
+  assert.deepEqual(entries[0].tiers.map((t) => t.above), [128000]);
+});
+
+test('a Gemini row without a cache-read rate is incomplete, only the missing cache write is free', () => {
+  const { entries, errors } = parseLiteLLM({
+    'gemini/gemini-4-gap': { litellm_provider: 'gemini', input_cost_per_token: 1e-6, output_cost_per_token: 1e-5 },
+  }, { asOf: ASOF });
+  assert.deepEqual(entries, []);
+  assert.deepEqual(errors, [{ id: 'gemini-4-gap', provider: 'google', reason: 'missing cacheRead' }]);
+
+  const dev = parseModelsDev({ google: { models: { 'gemini-4-gap': { cost: { input: 1, output: 10 } } } } }, { asOf: ASOF });
+  assert.deepEqual(dev.entries, []);
+  assert.deepEqual(dev.errors, [{ id: 'gemini-4-gap', provider: 'google', reason: 'missing cacheRead' }]);
+
+  const ok = parseModelsDev({ google: { models: { 'gemini-4-ok': { cost: { input: 1, output: 10, cache_read: 0.1 } } } } }, { asOf: ASOF });
+  assert.deepEqual(rates(byId(ok.entries)['gemini-4-ok']), { input: 1, output: 10, cacheRead: 0.1, cacheWrite: { default: 0 } });
 });

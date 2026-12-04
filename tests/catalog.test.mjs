@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { BUNDLED } from '../src/core/catalog-data.mjs';
 import * as catalog from '../src/core/catalog.mjs';
 import * as bands from '../src/core/bands.mjs';
@@ -160,6 +161,48 @@ test('an invalid overrides asOf is named in problems and the overrides still app
 
 test('a model id that is only a family of a bundled id is unpriced', () => {
   assert.equal(resolveModel('claude-opus-5-9', buildCatalog(BUNDLED)), null);
+});
+
+const fixture = (name) => JSON.parse(readFileSync(new URL(`./fixtures/prices/${name}.json`, import.meta.url), 'utf8'));
+const geminiBundle = () => sources.bundledSubset(sources.parseLiteLLM(fixture('litellm'), { asOf: '2026-11-11' }).entries);
+
+test('a bundled Gemini model is priced by its plain id, with the 200k tier for a long prompt', () => {
+  const built = buildCatalog(geminiBundle());
+  assert.deepEqual(built.problems, []);
+  assert.equal(resolveModel('gemini-4-carbon', built).provider, 'google');
+  // 100k input at $2/M, 10k output at $12/M, 50k cache read at $0.2/M; a cache write is free.
+  const short = { model: 'gemini-4-carbon', input: 100_000, output: 10_000, cacheRead: 50_000, cacheWrite: 1_000 };
+  assert.ok(Math.abs(requestCost(short, built) - (0.2 + 0.12 + 0.01)) < 1e-9);
+  // 250k input is over the 200k band, so $4/M in and $18/M out.
+  const long = { model: 'gemini-4-carbon', input: 250_000, output: 10_000, cacheRead: 0, cacheWrite: 0 };
+  assert.ok(Math.abs(requestCost(long, built) - (1 + 0.18)) < 1e-9);
+});
+
+test('the bundled catalog carries current Gemini models under plain ids', () => {
+  const google = BUNDLED.filter((entry) => entry.provider === 'google');
+  assert.ok(google.length > 0);
+  for (const entry of google) assert.match(entry.id, /^gemini-[3-9]/);
+  const built = buildCatalog(BUNDLED);
+  assert.equal(resolveModel(google[0].id, built).id, google[0].id);
+  assert.ok(requestCost({ model: google[0].id, input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0 }, built) > 0);
+});
+
+test('an unknown Gemini code name is unpriced until an alias override maps it to a priced Gemini model', () => {
+  const bundle = geminiBundle();
+  assert.equal(resolveModel('gemini-4-graphite', buildCatalog(bundle)), null);
+  assert.equal(requestCost({ model: 'gemini-4-graphite', input: 1000, output: 10, cacheRead: 0, cacheWrite: 0 }, buildCatalog(bundle)), null);
+  const built = buildCatalog(bundle, null, { aliases: { 'gemini-4-graphite': 'gemini-4-carbon' } });
+  assert.deepEqual(built.problems, []);
+  assert.equal(resolveModel('gemini-4-graphite', built).id, 'gemini-4-carbon');
+  assert.ok(requestCost({ model: 'gemini-4-graphite', input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0 }, built) > 0);
+});
+
+test('a new Gemini model added by an override takes the google provider from its id', () => {
+  const built = buildCatalog(BUNDLED, null, {
+    models: { 'gemini-test-1': { input: 1, output: 2, cacheRead: 0.1, cacheWrite: { default: 0 } } },
+  });
+  assert.deepEqual(built.problems, []);
+  assert.equal(built.entries.get('gemini-test-1').provider, 'google');
 });
 
 test('the catalog re-exports the band and id helpers unchanged', () => {

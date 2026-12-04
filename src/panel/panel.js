@@ -220,9 +220,11 @@ function sourceLabel(source) {
   const provider = source.provider === 'claude' ? 'Claude' : PROVIDER_LABELS[source.provider] || source.provider || 'Transcripts'
   const parts = String(source.path || source.label || '').split(/[\\/]+/).filter(Boolean)
   const name = parts.at(-1) || 'root'
-  const type = { orca: 'Orca root', default: 'Default', environment: 'Env root', extra: 'Folder' }[source.source] || 'Folder'
+  const type = { orca: 'Orca root', t3: 'T3 Code', default: 'Default', environment: 'Env root', extra: 'Folder' }[source.source] || 'Folder'
   let id = name
-  if (source.source === 'orca') id = (name === 'home' ? parts.at(-2) || name : name).slice(0, 8)
+  if (source.provider === 'antigravity' && source.source === 't3') id = (parts.at(-2) || name).slice(0, 8)
+  else if (source.provider === 'antigravity') id = source.source === 'orca' ? parts.at(-2) || name : { antigravity: 'IDE', 'antigravity-cli': 'CLI' }[name] || name
+  else if (source.source === 'orca') id = (name === 'home' ? parts.at(-2) || name : name).slice(0, 8)
   else if (name === 'home' || name === 'claude' || name === 'codex') id = parts.slice(-2).join('/')
   return `${provider} · ${type} · ${id}`
 }
@@ -240,8 +242,8 @@ function renderSources(r) {
   if (!list.length) return
   const pill = (s) => {
     const state = STATE_WORDS[s.state] ? s.state : 'ok'
-    const empty = s.provider === 'opencode' ? 'no database' : 'no transcripts'
-    const meta = state === 'off' ? 'turned off' : state === 'empty' ? empty : state === 'loading' ? 'connecting…' : state === 'error' ? 'failed' : state === 'warning' ? (s.message || 'check settings').toLowerCase().replace(/\.$/, '') : `${compact(s.records || 0)} turns · ${ago(s.lastScanAt)}`
+    const empty = s.provider === 'opencode' || s.provider === 'antigravity' ? 'no database' : 'no transcripts'
+    const meta = state === 'off' ? 'turned off' : state === 'empty' ? empty : state === 'loading' ? 'connecting…' : state === 'error' ? 'failed' : state === 'warning' ? (s.message || 'check settings').toLowerCase().replace(/\.$/, '') : `${compact(s.records || 0)} turns · ${ago(s.lastScanAt)}${s.encrypted ? ` · ${compact(s.encrypted)} encrypted` : ''}`
     const detail = [s.path || '', s.source ? `Source: ${s.source}` : '', state === 'empty' ? empty.replace(/^no /, 'No ') : STATE_WORDS[state], s.message, s.files !== undefined ? `${s.files} files` : '', s.ms ? `scanned in ${s.ms} ms` : '', s.latestRecordAt ? `Latest recorded usage: ${new Date(s.latestRecordAt).toLocaleString()}` : ''].filter(Boolean).join(' · ')
     const icon = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${SOURCE_ICONS[s.kind] || SOURCE_ICONS.local}</svg>`
     const label = sourceLabel(s)
@@ -257,7 +259,8 @@ function renderSources(r) {
   const prominent = list.filter((s) => !healthy.includes(s))
   const warnings = folders.length - healthy.length
   const off = folders.filter((s) => s.state === 'off').length
-  const roots = healthy.length ? `<details class="source-details"${wasOpen ? ' open' : ''}><summary>${folders.length} local ${folders.length === 1 ? 'source' : 'sources'}${off ? ` · ${off} off` : ''}${warnings ? ` · ${warnings} ${warnings === 1 ? 'warning' : 'warnings'}` : ''}</summary><div class="source-roots">${healthy.map(pill).join('')}</div></details>` : ''
+  const encrypted = folders.reduce((sum, s) => sum + (s.encrypted || 0), 0)
+  const roots = healthy.length ? `<details class="source-details"${wasOpen ? ' open' : ''}><summary>${folders.length} local ${folders.length === 1 ? 'source' : 'sources'}${off ? ` · ${off} off` : ''}${encrypted ? ` · ${compact(encrypted)} encrypted` : ''}${warnings ? ` · ${warnings} ${warnings === 1 ? 'warning' : 'warnings'}` : ''}</summary><div class="source-roots">${healthy.map(pill).join('')}</div></details>` : ''
   const hint = multi ? '' : '<span class="hint">Click a folder to leave it out. Add folders or SSH hosts in Settings → Plugins → Usage Insights.</span>'
   el.innerHTML = prominent.map(pill).join('') + roots + hint
   const problems = list.filter((s) => s.state === 'error' || s.state === 'warning')

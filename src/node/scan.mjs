@@ -1,5 +1,5 @@
 // Scanner adapter: walks Claude and Codex transcript roots and reads only what changed, and merges in
-// the OpenCode databases (opencode-source.mjs), which keep their own cache file.
+// the database-backed sources (db-sources.mjs and antigravity-source.mjs), which keep their own cache files.
 // Stat-first: a file whose `mtimeMs:size` key is unchanged costs one stat and no reads.
 // Entries keep the parser per file, so records survive tails. The persisted cache stores
 // { key, offset, kind, ctx, state } per file; `offset` is the end of the last complete line.
@@ -9,7 +9,8 @@ import { createRecordStore } from '../core/record-store.mjs';
 import { NameDict } from '../core/table.mjs';
 import { PROVIDERS } from '../core/providers.mjs';
 import { MARKER_BYTES, createRecordsConsumer, markedLines } from './lines.mjs';
-import { createOpencodeSource } from './opencode-source.mjs';
+import { createAntigravitySource } from './antigravity-source.mjs';
+import { opencodeDbSource } from './db-sources.mjs';
 import { createParsePool } from './parse-pool.mjs';
 import { pathFor, rootSpecs } from './paths.mjs';
 import { listTranscripts, readTranscript } from './transcript-files.mjs';
@@ -18,6 +19,7 @@ export { markedLines };
 
 const CACHE_VERSION = 6;
 const OPENCODE_CACHE_FILE = 'opencode-cache-v1.json';
+const ANTIGRAVITY_CACHE_FILE = 'antigravity-cache-v1.json';
 // Earlier caches, read when there is no current one. Their Claude entries carry over unread (parsers convert
 // pre-columns states); Codex files are read again, as their keys predate turn-based identity.
 const LEGACY_CACHE_VERSIONS = new Set([4, 5]);
@@ -40,11 +42,14 @@ export function createScanner({
   cacheFile,
   legacyCacheFile = null, // a path or a list of paths, newest first
   opencodeCacheFile = cacheFile ? pathFor(platform).join(pathFor(platform).dirname(cacheFile), OPENCODE_CACHE_FILE) : null,
+  antigravityCacheFile = cacheFile ? pathFor(platform).join(pathFor(platform).dirname(cacheFile), ANTIGRAVITY_CACHE_FILE) : null,
   concurrency = 8,
   // Threads that parse files read whole for the first time (first open, rewritten files).
   // 0 parses on the calling thread. Tail reads always parse inline: they are small.
   threads = Math.min(6, Math.max(0, (os.availableParallelism?.() ?? os.cpus().length) - 1)),
   now = () => Date.now(),
+  // Database-backed sources scanned after OpenCode's and Antigravity's (db-sources.mjs). Tests inject doubles here.
+  dbSources = [],
 } = {}) {
   const p = pathFor(platform);
   const limit = Math.max(1, Math.floor(concurrency));
@@ -56,8 +61,12 @@ export function createScanner({
   // Every file's table interns into one dictionary, so the store copies their columns in bulk.
   const names = new NameDict();
   let store = createRecordStore({ names });
-  // OpenCode databases are a second kind of source; their tables intern into the same dictionary.
-  const opencode = createOpencodeSource({ platform, env, home, fs, names, cacheFile: opencodeCacheFile });
+  // Database-backed sources are a second kind of source; their tables intern into the same dictionary.
+  const databases = [
+    opencodeDbSource({ platform, env, home, fs, names, cacheFile: opencodeCacheFile }),
+    createAntigravitySource({ platform, env, home, fs, names, cacheFile: antigravityCacheFile }),
+    ...dbSources,
+  ];
   let extra = { claude: [], codex: [], disabled: [] }; // folders from settings, see setExtraRoots
   let extraKey = '[[],[],[]]';
   let rootsGen = 0;
@@ -123,7 +132,7 @@ export function createScanner({
   function reset() {
     generation++;
     files = new Map();
-    opencode.reset();
+    for (const source of databases) source.reset();
     store = createRecordStore({ names });
     baseGen = null;
     loaded = true;
@@ -153,9 +162,15 @@ export function createScanner({
     await mapLimit(order, limit, (file) =>
       refreshFile(run, file, stats.get(file.path)).catch((error) => countFileError(run, file.path, error)),
     );
-    const opencodeRun = await opencode.scan({ force, disabled: folderSpecs.disabled });
-    run.errors += opencodeRun.errors;
-    if (opencodeRun.changed) run.changed = true;
+    const dbRuns = [];
+    let databaseErrors = 0;
+    for (const source of databases) {
+      const dbRun = await source.scan({ force, disabled: folderSpecs.disabled });
+      run.errors += dbRun.errors;
+      databaseErrors += dbRun.errors;
+      if (dbRun.changed) run.changed = true;
+      dbRuns.push(dbRun);
+    }
     const walked = new Set(found.map((file) => file.path));
     // Cached files under a turned-off folder stay cached, so turning it on again reads only what changed.
     const off = (path) => !walked.has(path) && underAny(run.disabled, path, p.sep);
@@ -175,7 +190,7 @@ export function createScanner({
       }
       sources.push({ id: path, table: entry.parser.table() });
     }
-    sources.push(...opencodeRun.sources);
+    for (const dbRun of dbRuns) sources.push(...dbRun.sources);
     const records = store.update(sources);
     // Each root counts every file it reaches, shared ones included, and the cached files under a dir of it
     // that failed to list.
@@ -187,13 +202,14 @@ export function createScanner({
       const { rows, latest } = folderCounts(folder, [...paths].map((path) => tables.get(path)).filter(Boolean));
       return publicFolder({ ...folder, files: folder.paths.size, records: rows, latestRecordAt: latest > -Infinity ? new Date(latest).toISOString() : null });
     });
-    statuses.push(publicFolder(opencodeRun.folder));
+    for (const dbRun of dbRuns) for (const folder of dbRun.folders) statuses.push(publicFolder(folder));
     return {
       records,
       sources,
       names,
-      files: found.length + opencodeRun.files,
+      files: found.length + dbRuns.reduce((sum, dbRun) => sum + dbRun.files, 0),
       errors: run.errors,
+      databaseErrors, // the part of errors that came from database sources, not transcript files
       changed: run.changed,
       folders: statuses,
       skipped: run.skipped,
@@ -384,7 +400,7 @@ export function createScanner({
   }
 
   function persist() {
-    const job = saveChain.then(writeCache).then(() => opencode.flush());
+    const job = saveChain.then(writeCache).then(() => Promise.all(databases.map((source) => source.flush())));
     saveChain = job.catch(() => {});
     return job;
   }
@@ -478,8 +494,8 @@ function listOfStrings(value) {
   return Array.isArray(value) ? value.filter((item) => typeof item === 'string' && item !== '') : [];
 }
 
-function publicFolder({ path, kind, source, state, files, records, latestRecordAt, message }) {
-  return { path, kind, source, state, files, records, latestRecordAt, ...(message ? { message } : {}) };
+function publicFolder({ path, kind, source, state, files, records, latestRecordAt, message, encrypted }) {
+  return { path, kind, source, state, files, records, latestRecordAt, ...(message ? { message } : {}), ...(encrypted ? { encrypted } : {}) };
 }
 
 

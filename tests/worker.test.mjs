@@ -173,6 +173,7 @@ test('manifest is the trusted worker with exactly the declared keys', () => {
   const allowedTop = ['manifestVersion', 'id', 'name', 'version', 'execution', 'description', 'author', 'license', 'repository', 'icon', 'cover', 'screenshots', 'engines', 'pluginApi', 'main', 'contributes', 'capabilities']
   assert.deepEqual(Object.keys(manifest).filter((k) => !allowedTop.includes(k)), [], 'no unknown top-level keys')
   assert.equal(manifest.manifestVersion, 2)
+  assert.match(manifest.description, /Antigravity/)
   assert.equal(manifest.id, 'usage-insights')
   assert.equal(manifest.publisher, undefined, 'publisher is derived from the repo owner')
   assert.equal(manifest.execution, 'trusted-worker')
@@ -679,6 +680,30 @@ test('skipped compressed files show on the This machine status', async () => {
   assert.equal(local.state, 'warning');
   assert.equal(local.message, '1 transcript file could not be read; 3 compressed Codex files skipped: zstd unavailable; 1 compressed Codex file skipped: too large');
   await worker.stop();
+});
+
+test('database read errors are worded as databases, apart from unreadable transcript files', async () => {
+  const mock = mockOrca();
+  const folder = path.join(os.tmpdir(), 'usage-antigravity');
+  const scanner = fakeScanner(() =>
+    result([usageRecord()], false, {
+      errors: 3,
+      databaseErrors: 2,
+      folders: [{ path: folder, kind: 'antigravity', state: 'ok', files: 3, records: 4, encrypted: 2 }],
+    }),
+  );
+  const worker = startWorker(mock.orca, scanner, { now: NOON, pollMs: 60_000 });
+  await worker.ready;
+  const [local, antigravity] = (await mock.handlers.get('usage.report')({})).sources;
+  assert.equal(local.message, '1 transcript file could not be read; 2 databases could not be read');
+  assert.equal(antigravity.encrypted, 2);
+  await worker.stop();
+
+  const only = mockOrca();
+  const databasesOnly = startWorker(only.orca, fakeScanner(() => result([usageRecord()], false, { errors: 1, databaseErrors: 1 })), { now: NOON, pollMs: 60_000 });
+  await databasesOnly.ready;
+  assert.equal((await only.handlers.get('usage.report')({})).sources[0].message, '1 database could not be read');
+  await databasesOnly.stop();
 });
 
 test('scope worktrees keeps only worktree workspaces, with case-insensitive matching on win32', async () => {

@@ -448,6 +448,52 @@ test('source roots have distinct short labels, neutral empty state and visible w
 })
 
 
+test('Antigravity sources are told apart: IDE, CLI and each Orca chat home, with the encrypted gap in view', async () => {
+  const gemini = '/Users/neo/.gemini'
+  const orca = '/Users/neo/Library/Application Support/orca'
+  const antigravity = (path, source, extra = {}) => ({ kind: 'folder', label: path, path, provider: 'antigravity', source, state: 'ok', records: 5, ...extra })
+  const { get } = await mountPanel((input) => {
+    const report = sampleReport(input.range, input.includeCache)
+    report.sources = [report.sources[0],
+      antigravity(`${gemini}/antigravity`, 'default', { encrypted: 3 }),
+      antigravity(`${gemini}/antigravity-cli`, 'default'),
+      antigravity(`${orca}/antigravity-chat/antigravity-acp`, 'orca'),
+      antigravity(`${orca}/antigravity-agy-chat/antigravity-acp`, 'orca'),
+    ]
+    return report
+  })
+  const html = get('sources').innerHTML
+  const names = [...html.matchAll(/<span class="name">([^<]*)<\/span>/g)].map((m) => m[1])
+  assert.equal(new Set(names.filter((n) => n.startsWith('Antigravity'))).size, 4, `every Antigravity source has its own label: ${names}`)
+  assert.match(html, /Antigravity · Default · IDE/)
+  assert.match(html, /Antigravity · Default · CLI/)
+  assert.match(html, /Antigravity · Orca root · antigravity-chat/)
+  assert.match(html, /Antigravity · Orca root · antigravity-agy-chat/)
+  assert.match(html, /<span class="meta">[^<]*3 encrypted[^<]*<\/span>/, 'the encrypted count shows on the source, not only in its tooltip')
+  assert.match(html, /<summary>4 local sources · 3 encrypted/, 'and on the collapsed list')
+})
+
+test("T3 Code's Antigravity data folders are labelled as T3 Code, one per instance", async () => {
+  const t3 = '/Users/neo/.t3/userdata/providers/antigravity'
+  const antigravity = (path) => ({ kind: 'folder', label: path, path, provider: 'antigravity', source: 't3', state: 'ok', records: 5 })
+  const { get } = await mountPanel((input) => {
+    const report = sampleReport(input.range, input.includeCache)
+    report.sources = [report.sources[0],
+      antigravity(`${t3}/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp`),
+      antigravity(`${t3}/ff00aa11bb22cc33/antigravity-acp`),
+    ]
+    return report
+  })
+  const html = get('sources').innerHTML
+  assert.match(html, /Antigravity · T3 Code · ac0a3dfd/)
+  assert.match(html, /Antigravity · T3 Code · ff00aa11/)
+})
+
+test('the footnote names every Antigravity place it reads', () => {
+  const html = readFileSync(new URL('../panel/index.html', import.meta.url), 'utf8')
+  assert.match(html, /Antigravity IDE, CLI, Orca chat and T3 Code conversations/)
+})
+
 test('an open filters menu stays within the resized viewport and leaves its footer reachable', async () => {
   const { get, viewport, events } = await mountPanel()
   const pop = get('filters-pop')

@@ -526,9 +526,10 @@ export function startWorker(orca, scanner, {
       ...stamp,
     };
     const notes = [];
-    if (result.errors > 0) {
-      notes.push(`${result.errors === 1 ? '1 transcript file' : `${result.errors} transcript files`} could not be read`);
-    }
+    const databaseErrors = result.databaseErrors ?? 0;
+    const fileErrors = (result.errors ?? 0) - databaseErrors;
+    if (fileErrors > 0) notes.push(`${fileErrors === 1 ? '1 transcript file' : `${fileErrors} transcript files`} could not be read`);
+    if (databaseErrors > 0) notes.push(`${databaseErrors === 1 ? '1 database' : `${databaseErrors} databases`} could not be read`);
     const zstd = result.skipped?.zstd ?? 0;
     const tooLarge = result.skipped?.tooLarge ?? 0;
     if (zstd > 0) notes.push(`${zstd} compressed Codex ${zstd === 1 ? 'file' : 'files'} skipped: zstd unavailable`);
@@ -548,6 +549,7 @@ export function startWorker(orca, scanner, {
       records: folder.records,
       ...stamp,
       ...(folder.message ? { message: folder.message } : {}),
+      ...(folder.encrypted ? { encrypted: folder.encrypted } : {}),
     }));
     return { records: result.records, files: filesOf(result), names: result.names, changed: result.changed === true, statuses: [local, ...folders] };
   }
