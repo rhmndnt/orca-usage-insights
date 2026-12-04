@@ -74,6 +74,30 @@ sqliteTest('each source is turned off on its own and the others stay counted', a
   assert.deepEqual(await states([]), { states: { [ide]: 'ok', [cli]: 'ok', [chat]: 'ok', [agy]: 'ok' }, turns: 4 });
 });
 
+// T3 Code runs Antigravity with a data folder of its own per T3 Code instance:
+// `~/.t3/userdata/providers/antigravity/<instance>/antigravity-acp`.
+const t3Home = (base, instance) => path.join(base, '.t3', 'userdata', 'providers', 'antigravity', instance, 'antigravity-acp');
+
+sqliteTest("each of T3 Code's Antigravity data folders is a source, and can be turned off", async (t) => {
+  const base = await temp(t);
+  const ide = await dbFolder(path.join(base, '.gemini', 'antigravity'), ['11111111-0000-0000-0000-000000000001']);
+  const first = await dbFolder(t3Home(base, 'ac0a3dfd6ddd'), ['55555555-0000-0000-0000-000000000001', '55555555-0000-0000-0000-000000000002']);
+  const second = await dbFolder(t3Home(base, 'ff00aa11bb22'), ['66666666-0000-0000-0000-000000000001']);
+  // An instance folder without conversation databases is not a source.
+  await fsp.mkdir(path.join(t3Home(base, '0000empty000'), 'conversations'), { recursive: true });
+  const scanner = scannerFor(base);
+
+  const run = await scanner.scan();
+  assert.deepEqual(summary(antigravityFolders(run)), [[ide, 'ok', 1, 1], [first, 'ok', 2, 2], [second, 'ok', 1, 1]]);
+  assert.deepEqual(antigravityFolders(run).map((f) => f.source), ['default', 't3', 't3']);
+  assert.deepEqual([...new Set(run.records.toRecords().map((r) => r.provider))], ['antigravity']);
+
+  scanner.setExtraRoots({ disabled: [first] });
+  const off = await scanner.scan({ force: true });
+  assert.deepEqual(Object.fromEntries(antigravityFolders(off).map((f) => [f.path, f.state])), { [ide]: 'ok', [first]: 'off', [second]: 'ok' });
+  assert.equal(off.records.length, 2);
+});
+
 // The summaries database sits in each data folder, next to `conversations/`: CLI and Orca chat conversations
 // get their session and project from their own folder's file, not from the IDE's.
 

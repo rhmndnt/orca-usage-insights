@@ -41,8 +41,9 @@ async function listConversations({ fs, p, dir }) {
 }
 
 // Every Antigravity data folder on this machine that counts as a source: the IDE's and the CLI's under
-// `.gemini`, and each Orca Antigravity chat home (`antigravity-acp` inside each `antigravity-*-chat` folder of
-// Orca's user data). The one qualification rule lives here: a folder is a source only when its
+// `.gemini`, each Orca Antigravity chat home (`antigravity-acp` inside each `antigravity-*-chat` folder of
+// Orca's user data), and each T3 Code instance's (`.t3/userdata/providers/antigravity/<instance>/antigravity-acp`
+// under the home). The one qualification rule lives here: a folder is a source only when its
 // `conversations` folder holds at least one conversation database. Folders with only encrypted `.pb`
 // conversations (old IDE and backup folders), with none, or that do not exist are not sources.
 // `{ folders: [{ dir, source, dbs, pbCount }], problems: [{ path, code }] }`; `problems` are folders
@@ -64,6 +65,17 @@ export async function findAntigravityFolders({ fs, platform = process.platform, 
     }
   } catch (error) {
     if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') problems.push({ path: userData, code: error?.code ?? 'error' });
+  }
+  // T3 Code runs Antigravity with a data folder of its own per T3 Code instance.
+  const t3 = p.join(homeDir({ platform, env, home }), '.t3', 'userdata', 'providers', 'antigravity');
+  try {
+    const entries = await fs.readdir(t3, { withFileTypes: true });
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (!(entry.isDirectory() || entry.isSymbolicLink())) continue;
+      candidates.push({ dir: p.join(t3, entry.name, 'antigravity-acp'), source: 't3' });
+    }
+  } catch (error) {
+    if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') problems.push({ path: t3, code: error?.code ?? 'error' });
   }
   const folders = [];
   for (const { dir, source } of candidates) {

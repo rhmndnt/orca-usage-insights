@@ -220,9 +220,10 @@ function sourceLabel(source) {
   const provider = source.provider === 'claude' ? 'Claude' : PROVIDER_LABELS[source.provider] || source.provider || 'Transcripts'
   const parts = String(source.path || source.label || '').split(/[\\/]+/).filter(Boolean)
   const name = parts.at(-1) || 'root'
-  const type = { orca: 'Orca root', default: 'Default', environment: 'Env root', extra: 'Folder' }[source.source] || 'Folder'
+  const type = { orca: 'Orca root', t3: 'T3 Code', default: 'Default', environment: 'Env root', extra: 'Folder' }[source.source] || 'Folder'
   let id = name
-  if (source.provider === 'antigravity') id = source.source === 'orca' ? parts.at(-2) || name : { antigravity: 'IDE', 'antigravity-cli': 'CLI' }[name] || name
+  if (source.provider === 'antigravity' && source.source === 't3') id = (parts.at(-2) || name).slice(0, 8)
+  else if (source.provider === 'antigravity') id = source.source === 'orca' ? parts.at(-2) || name : { antigravity: 'IDE', 'antigravity-cli': 'CLI' }[name] || name
   else if (source.source === 'orca') id = (name === 'home' ? parts.at(-2) || name : name).slice(0, 8)
   else if (name === 'home' || name === 'claude' || name === 'codex') id = parts.slice(-2).join('/')
   return `${provider} · ${type} · ${id}`
