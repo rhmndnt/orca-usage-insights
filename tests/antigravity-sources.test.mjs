@@ -122,6 +122,35 @@ sqliteTest('each source is turned off on its own and the others stay counted', a
   assert.deepEqual(await states([]), { states: { [ide]: 'ok', [cli]: 'ok', [chat]: 'ok', [agy]: 'ok' }, turns: 4 });
 });
 
+// The summaries database sits in each data folder, next to `conversations/`: CLI and Orca chat conversations
+// get their session and project from their own folder's file, not from the IDE's.
+function createSummaries(file, rows) {
+  const db = new DatabaseSync(file);
+  db.exec('CREATE TABLE conversation_summaries(conversation_id text PRIMARY KEY, workspace_uris text NOT NULL, last_modified_time text NOT NULL DEFAULT \'\', last_user_input_time text NOT NULL DEFAULT \'\', parent_conversation_id text NOT NULL DEFAULT \'\', nesting_depth integer NOT NULL DEFAULT 0)');
+  for (const row of rows) {
+    db.prepare('INSERT INTO conversation_summaries (conversation_id, workspace_uris, parent_conversation_id, nesting_depth) VALUES (?, ?, ?, ?)').run(row.id, JSON.stringify(row.uris), row.parent ?? '', row.depth ?? 0);
+  }
+  db.close();
+}
+
+sqliteTest('the CLI and Orca chat sources read sessions and projects from their own summaries', async (t) => {
+  const base = await temp(t);
+  const parent = '11111111-0000-0000-0000-000000000001';
+  const child = '11111111-0000-0000-0000-000000000002';
+  const cli = await dbFolder(path.join(base, '.gemini', 'antigravity-cli'), [parent, child]);
+  const chat = await dbFolder(orcaHome(base, 'antigravity-chat'), ['22222222-0000-0000-0000-000000000001']);
+  createSummaries(path.join(cli, 'conversation_summaries.db'), [
+    { id: parent, uris: ['file:///work/cli-app'] },
+    { id: child, uris: ['file:///work/cli-app'], parent, depth: 1 },
+  ]);
+  createSummaries(path.join(chat, 'conversation_summaries.db'), [{ id: '22222222-0000-0000-0000-000000000001', uris: ['file:///work/chat-app'] }]);
+
+  const run = await scannerFor(base).scan();
+  const byId = Object.fromEntries(run.records.toRecords().map((r) => [r.sessionId + '|' + r.project, true]));
+  assert.deepEqual(Object.keys(byId).sort(), [`${parent}|cli-app`, '22222222-0000-0000-0000-000000000001|chat-app'].sort());
+  assert.equal(run.records.length, 3, 'the child turn belongs to its parent session, not a session of its own');
+});
+
 sqliteTest('a folder with only .pb conversations, or none, is not a source', async (t) => {
   const base = await temp(t);
   const pbOnly = path.join(base, '.gemini', 'antigravity-cli', 'conversations');
