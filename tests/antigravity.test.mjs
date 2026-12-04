@@ -271,15 +271,31 @@ test('Antigravity has its own name and chart colour, and Explain prompts use the
   assert.match(prompt, /my Antigravity sessions/);
 });
 
-sqliteTest('a row that cannot be decoded is skipped and the other turns still count', async (t) => {
+const ID2 = '66666666-7777-8888-9999-000000000000';
+const ID3 = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+
+function goodConversation(dir, id, input = 10) {
+  createConversation(path.join(dir, 'conversations', `${id}.db`), {
+    turns: [genBlob({ stepIndex: 0, input, output: 5 })],
+    steps: [{ idx: 1, ms: T0 }],
+  });
+}
+
+const antigravityFolder = (result) => result.folders.find((f) => f.kind === 'antigravity');
+
+sqliteTest('encrypted .pb conversations are counted on the source status and add no turns', async (t) => {
   const base = await temp(t);
   const dir = await ideFolder(base);
-  createConversation(path.join(dir, 'conversations', `${ID}.db`), {
-    turns: [genBlob({ stepIndex: 0, input: 10, output: 5 }), Buffer.from([0x0a, 0xff]), genBlob({ stepIndex: 2, input: 20, output: 6 })],
-    steps: [{ idx: 1, ms: T0 }, { idx: 3, ms: T0 + 2000 }],
-  });
+  goodConversation(dir, ID);
+  await fsp.writeFile(path.join(dir, 'conversations', `${ID2}.pb`), 'encrypted');
+  await fsp.writeFile(path.join(dir, 'conversations', `${ID3}.pb`), 'encrypted');
+  await fsp.mkdir(path.join(dir, 'conversations', 'folder.pb'));
+
   const result = await scannerFor(base).scan();
-  assert.deepEqual(result.records.toRecords().map((r) => r.input), [10, 20]);
+  assert.deepEqual(result.records.toRecords().map((r) => r.input), [10]);
+  const folder = antigravityFolder(result);
+  assert.equal(folder.state, 'ok');
+  assert.match(folder.message, /2 .*encrypted.*can't be read/);
   assert.equal(result.errors, 0);
 });
 
@@ -391,4 +407,91 @@ sqliteTest('a summaries change re-attributes the turns of a conversation that di
   const [record] = (await source.scan()).sources[0].table.toRecords();
   assert.equal(record.sessionId, ROOT);
   assert.equal(record.project, 'app');
+});
+
+sqliteTest('one encrypted conversation is worded in the singular, and none adds no message', async (t) => {
+  const base = await temp(t);
+  const dir = await ideFolder(base);
+  goodConversation(dir, ID);
+  assert.equal(antigravityFolder(await scannerFor(base).scan()).message, undefined);
+  await fsp.writeFile(path.join(dir, 'conversations', `${ID2}.pb`), 'encrypted');
+  assert.match(antigravityFolder(await scannerFor(base).scan()).message, /^1 .*conversation is encrypted/);
+});
+
+sqliteTest('a database without the expected tables is skipped with a warning and the others still count', async (t) => {
+  const base = await temp(t);
+  const dir = await ideFolder(base);
+  goodConversation(dir, ID);
+  const odd = new DatabaseSync(path.join(dir, 'conversations', `${ID2}.db`));
+  odd.exec('CREATE TABLE something_else (a integer); INSERT INTO something_else VALUES (1)');
+  odd.close();
+  goodConversation(dir, ID3, 20);
+
+  const result = await scannerFor(base).scan();
+  assert.deepEqual(result.records.toRecords().map((r) => r.input).sort((a, b) => a - b), [10, 20]);
+  const folder = antigravityFolder(result);
+  assert.equal(folder.state, 'warning');
+  assert.equal(folder.message, 'Some Antigravity data could not be read');
+  assert.equal(result.errors, 0);
+});
+
+sqliteTest('a file that is not a database is skipped with a warning', async (t) => {
+  const base = await temp(t);
+  const dir = await ideFolder(base);
+  goodConversation(dir, ID);
+  await fsp.writeFile(path.join(dir, 'conversations', `${ID2}.db`), 'this is not a sqlite database at all, just text');
+
+  const result = await scannerFor(base).scan();
+  assert.equal(result.records.length, 1);
+  assert.equal(antigravityFolder(result).state, 'warning');
+  assert.equal(result.errors, 0);
+});
+
+sqliteTest('an empty database file is an empty conversation, with no warning and no turns', async (t) => {
+  const base = await temp(t);
+  const dir = await ideFolder(base);
+  goodConversation(dir, ID);
+  await fsp.writeFile(path.join(dir, 'conversations', `${ID2}.db`), '');
+
+  const result = await scannerFor(base).scan();
+  assert.equal(result.records.length, 1);
+  const folder = antigravityFolder(result);
+  assert.equal(folder.state, 'ok');
+  assert.equal(folder.message, undefined);
+});
+
+sqliteTest('a usage blob that does not decode skips that conversation with a warning and the others still count', async (t) => {
+  const base = await temp(t);
+  const dir = await ideFolder(base);
+  goodConversation(dir, ID);
+  createConversation(path.join(dir, 'conversations', `${ID2}.db`), {
+    turns: [genBlob({ stepIndex: 0, input: 99, output: 5 }), Buffer.from([0x0a, 0xff])],
+    steps: [{ idx: 1, ms: T0 }],
+  });
+  goodConversation(dir, ID3, 20);
+
+  const result = await scannerFor(base).scan();
+  assert.deepEqual(result.records.toRecords().map((r) => r.input).sort((a, b) => a - b), [10, 20]);
+  const folder = antigravityFolder(result);
+  assert.equal(folder.state, 'warning');
+  assert.equal(folder.message, 'Some Antigravity data could not be read');
+  assert.equal(result.errors, 0);
+});
+
+sqliteTest('the warning and the encrypted count show together, and a repaired conversation clears the warning', async (t) => {
+  const base = await temp(t);
+  const dir = await ideFolder(base);
+  goodConversation(dir, ID);
+  await fsp.writeFile(path.join(dir, 'conversations', `${ID3}.pb`), 'encrypted');
+  const file = path.join(dir, 'conversations', `${ID2}.db`);
+  createConversation(file, { turns: [Buffer.from([0x0a, 0xff])] });
+
+  const scanner = scannerFor(base);
+  const folder = antigravityFolder(await scanner.scan());
+  assert.equal(folder.state, 'warning');
+  assert.match(folder.message, /^Some Antigravity data could not be read/);
+  assert.match(folder.message, /1 .*conversation is encrypted/);
+
+  await fsp.rm(file);
+  assert.equal(antigravityFolder(await scanner.scan({ force: true })).state, 'ok');
 });

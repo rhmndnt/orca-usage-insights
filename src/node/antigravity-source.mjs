@@ -55,10 +55,10 @@ export function createAntigravitySource({
     let records = 0;
     let latest = -Infinity;
     let state = found.dbs.length === 0 ? 'empty' : 'ok';
-    let message = null;
+    const notes = [];
     const warn = (text) => {
       state = 'warning';
-      message ??= text;
+      if (!notes.includes(text)) notes.unshift(text);
     };
     const parents = await summariesOf(found.dir);
     for (const db of found.dbs) {
@@ -93,6 +93,8 @@ export function createAntigravitySource({
           continue;
         } else if (result.status === 'unsupported') {
           warn(result.error);
+        } else if (result.status === 'drift') {
+          warn('Some Antigravity data could not be read'); // skipped; the other conversations still load
         } else {
           out.errors++;
           warn('Some Antigravity data could not be read');
@@ -110,13 +112,16 @@ export function createAntigravitySource({
       dbs.delete(path);
       out.changed = dirty = true;
     }
+    if (found.pbCount > 0) {
+      notes.push(`${found.pbCount} older ${found.pbCount === 1 ? 'conversation is' : 'conversations are'} encrypted and can't be read`);
+    }
     out.folders.push(folder({
       path: found.dir,
       state,
       files: out.files,
       records,
       latestRecordAt: latest > -Infinity ? new Date(latest).toISOString() : null,
-      message,
+      message: notes.join(' · ') || null,
     }));
     return out;
   }
