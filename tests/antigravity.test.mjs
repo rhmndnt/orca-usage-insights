@@ -8,6 +8,7 @@ import { buildExplainPrompt } from '../src/core/breakdown/explain.mjs';
 import { PROVIDER_COLORS, providerColor } from '../src/panel/charts.mjs';
 import { createAntigravitySource } from '../src/node/antigravity-source.mjs';
 import { createScanner } from '../src/node/scan.mjs';
+import { inScope } from '../src/core/filters.mjs';
 
 let DatabaseSync = null;
 try {
@@ -296,6 +297,116 @@ sqliteTest('encrypted .pb conversations are counted on the source status and add
   assert.equal(folder.state, 'ok');
   assert.match(folder.message, /2 .*encrypted.*can't be read/);
   assert.equal(result.errors, 0);
+});
+
+// The IDE's `conversation_summaries.db` sits in the data folder, next to `conversations/`.
+function createSummaries(file, rows) {
+  const db = new DatabaseSync(file);
+  db.exec(`CREATE TABLE conversation_summaries(conversation_id text PRIMARY KEY, workspace_uris text NOT NULL, last_modified_time text NOT NULL DEFAULT '', last_user_input_time text NOT NULL DEFAULT '', parent_conversation_id text NOT NULL DEFAULT '', nesting_depth integer NOT NULL DEFAULT 0)`);
+  for (const row of rows) {
+    const uris = typeof row.uris === 'string' ? row.uris : JSON.stringify(row.uris ?? []);
+    db.prepare('INSERT INTO conversation_summaries (conversation_id, workspace_uris, parent_conversation_id, nesting_depth) VALUES (?, ?, ?, ?)').run(row.id, uris, row.parent ?? '', row.depth ?? 0);
+  }
+  db.close();
+}
+
+const ROOT = 'aaaaaaaa-0000-0000-0000-000000000001';
+const CHILD = 'bbbbbbbb-0000-0000-0000-000000000002';
+const GRANDCHILD = 'cccccccc-0000-0000-0000-000000000003';
+
+async function addConversation(dir, id, ms = T0) {
+  createConversation(path.join(dir, 'conversations', `${id}.db`), {
+    turns: [genBlob({ stepIndex: 0, input: 10, output: 5 })],
+    steps: [{ idx: 1, ms }],
+  });
+}
+
+const byId = (records) => Object.fromEntries(records.map((r) => [r.key.split(':')[1], r]));
+
+sqliteTest('turns of nested conversations carry the top-level conversation as their session', async (t) => {
+  const base = await temp(t);
+  const dir = await ideFolder(base);
+  for (const id of [ROOT, CHILD, GRANDCHILD]) await addConversation(dir, id);
+  createSummaries(path.join(dir, 'conversation_summaries.db'), [
+    { id: ROOT, uris: ['file:///work/app'] },
+    { id: CHILD, uris: ['file:///work/app'], parent: ROOT, depth: 1 },
+    { id: GRANDCHILD, uris: ['file:///work/app'], parent: CHILD, depth: 2 },
+  ]);
+
+  const records = byId((await scannerFor(base).scan()).records.toRecords());
+  assert.equal(records[ROOT].sessionId, ROOT);
+  assert.equal(records[CHILD].sessionId, ROOT);
+  assert.equal(records[GRANDCHILD].sessionId, ROOT);
+});
+
+sqliteTest('a conversation missing from the summaries is its own session, with or without a summaries file', async (t) => {
+  const base = await temp(t);
+  const dir = await ideFolder(base);
+  await addConversation(dir, ROOT);
+  await addConversation(dir, CHILD);
+  createSummaries(path.join(dir, 'conversation_summaries.db'), [{ id: ROOT, uris: ['file:///work/app'] }]);
+  const records = byId((await scannerFor(base).scan()).records.toRecords());
+  assert.equal(records[CHILD].sessionId, CHILD);
+  assert.equal(records[CHILD].project, '');
+  assert.equal(records[CHILD].cwd, '');
+});
+
+sqliteTest('a conversation with several workspace folders belongs to the first, and its project is that folder name', async (t) => {
+  const base = await temp(t);
+  const dir = await ideFolder(base);
+  await addConversation(dir, ROOT);
+  createSummaries(path.join(dir, 'conversation_summaries.db'), [
+    { id: ROOT, uris: ['file:///Users/me/Code/My%20App', 'file:///Users/me/Code/other'] },
+  ]);
+  const [record] = (await scannerFor(base).scan()).records.toRecords();
+  assert.equal(record.cwd, '/Users/me/Code/My App');
+  assert.equal(record.project, 'My App');
+});
+
+sqliteTest('a conversation with no workspace folder has no project and no working folder', async (t) => {
+  const base = await temp(t);
+  const dir = await ideFolder(base);
+  for (const id of [ROOT, CHILD, GRANDCHILD]) await addConversation(dir, id);
+  createSummaries(path.join(dir, 'conversation_summaries.db'), [
+    { id: ROOT, uris: '' }, // the IDE writes an empty string, not `[]`, for some rows
+    { id: CHILD, uris: [] },
+    { id: GRANDCHILD, uris: 'not json' },
+  ]);
+  const records = byId((await scannerFor(base).scan()).records.toRecords());
+  for (const id of [ROOT, CHILD, GRANDCHILD]) {
+    assert.equal(records[id].project, '');
+    assert.equal(records[id].cwd, '');
+    assert.equal(records[id].sessionId, id);
+  }
+});
+
+sqliteTest('Worktrees only keeps Antigravity turns whose first workspace folder is an Orca worktree', async (t) => {
+  const base = await temp(t);
+  const dir = await ideFolder(base);
+  await addConversation(dir, ROOT);
+  await addConversation(dir, CHILD);
+  createSummaries(path.join(dir, 'conversation_summaries.db'), [
+    { id: ROOT, uris: ['file:///orca/worktrees/feature', 'file:///elsewhere'] },
+    { id: CHILD, uris: ['file:///elsewhere', 'file:///orca/worktrees/feature'] },
+  ]);
+  const records = (await scannerFor(base).scan()).records.toRecords();
+  const scope = { roots: ['/orca/worktrees/feature'] };
+  assert.deepEqual(records.filter((r) => inScope(r.cwd, scope)).map((r) => r.sessionId), [ROOT]);
+});
+
+sqliteTest('a summaries change re-attributes the turns of a conversation that did not change', async (t) => {
+  const base = await temp(t);
+  const dir = await ideFolder(base);
+  await addConversation(dir, CHILD);
+  const source = createAntigravitySource({ home: base, env: { HOME: base } });
+  assert.equal((await source.scan()).sources[0].table.toRecords()[0].sessionId, CHILD);
+  createSummaries(path.join(dir, 'conversation_summaries.db'), [
+    { id: ROOT, uris: ['file:///work/app'] },
+    { id: CHILD, uris: ['file:///work/app'], parent: ROOT, depth: 1 },
+  ]);
+  const [record] = (await source.scan()).sources[0].table.toRecords();
+  assert.equal(record.sessionId, ROOT);
+  assert.equal(record.project, 'app');
 });
 
 sqliteTest('one encrypted conversation is worded in the singular, and none adds no message', async (t) => {

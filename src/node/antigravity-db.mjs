@@ -104,11 +104,80 @@ export async function loadSqlite() {
   return (await import('node:sqlite')).DatabaseSync;
 }
 
+// The data folder's `conversation_summaries.db` is the only place that knows a conversation's parent and its
+// workspace folders. `{ ok, rows }`, rows being conversation id -> `{ parent, cwd }`: `parent` is '' for a
+// top-level conversation, `cwd` is the first workspace folder as a path ('' when there is none). Not ok when
+// the database cannot be read, so the caller asks again next scan instead of remembering an empty answer.
+export async function readAntigravitySummaries({ path, sqlite = loadSqlite } = {}) {
+  const rows = new Map();
+  let db;
+  try {
+    const DatabaseSync = await sqlite();
+    db = new DatabaseSync(path, { readOnly: true });
+    db.exec('PRAGMA busy_timeout = 2000');
+    for (const row of db.prepare('SELECT conversation_id, workspace_uris, parent_conversation_id FROM conversation_summaries').all()) {
+      rows.set(row.conversation_id, { parent: row.parent_conversation_id || '', cwd: firstWorkspacePath(row.workspace_uris) });
+    }
+    return { ok: true, rows };
+  } catch {
+    return { ok: false, rows };
+  } finally {
+    try {
+      db?.close();
+    } catch {}
+  }
+}
+
+// `{ sessionId, cwd }` of a conversation. A subagent's turns count under the top-level conversation, found by
+// walking the parents up; a conversation the summaries do not list is its own session and has no folder.
+export function conversationContext(id, summaries) {
+  const own = summaries.get(id);
+  let sessionId = id;
+  const seen = new Set([id]);
+  for (let parent = own?.parent; parent && !seen.has(parent); parent = summaries.get(parent)?.parent) {
+    seen.add(parent);
+    sessionId = parent;
+  }
+  return { sessionId, cwd: own?.cwd ?? '' };
+}
+
+// `workspace_uris` is a JSON array of percent-encoded `file://` URIs; the IDE sometimes writes '' instead of
+// `[]`. The first entry is the main folder. '' when there is no usable one.
+function firstWorkspacePath(text) {
+  let uris;
+  try {
+    uris = JSON.parse(text);
+  } catch {
+    return '';
+  }
+  const first = Array.isArray(uris) ? uris[0] : undefined;
+  if (typeof first !== 'string') return '';
+  let url;
+  try {
+    url = new URL(first);
+  } catch {
+    return '';
+  }
+  if (url.protocol !== 'file:') return '';
+  let path;
+  try {
+    path = decodeURIComponent(url.pathname);
+  } catch {
+    return '';
+  }
+  return /^\/[A-Za-z]:/.test(path) ? path.slice(1).replaceAll('/', '\\') : path;
+}
+
+// Last path segment; splits on both separators so a Windows folder parses on any OS.
+function lastSegment(path) {
+  return path.split(/[\\/]+/).filter(Boolean).pop() ?? '';
+}
+
 // Reads one conversation into a table of turns. `status` is 'ok', 'missing' (no database), 'unsupported'
 // (no `node:sqlite`), 'drift' (the file is not in the format this reader knows: no such tables, or a usage blob
 // that does not decode, so the conversation is left out) or 'error'. A 0-byte database has no tables yet and is
 // an empty conversation, not drift. Whole-conversation reads: a conversation is small next to a transcript.
-export async function readAntigravityConversation({ fs, path, id, key, names, sqlite = loadSqlite } = {}) {
+export async function readAntigravityConversation({ fs, path, id, key, names, sqlite = loadSqlite, sessionId = id, cwd = '' } = {}) {
   key ??= await antigravityKey({ fs, path });
   if (key === null) return { status: 'missing', key };
   let DatabaseSync;
@@ -135,7 +204,7 @@ export async function readAntigravityConversation({ fs, path, id, key, names, sq
       const step = stepAt.get(turn.stepIndex + 1);
       const ms = step ? stepTimeMs(step.metadata) : null;
       if (!plausible(ms)) continue;
-      table.push(`antigravity:${id}:${row.idx}`, ms, 'antigravity', turn.model, '', id, '', 'local', turn.input, turn.output, turn.cacheRead, 0, 0);
+      table.push(`antigravity:${id}:${row.idx}`, ms, 'antigravity', turn.model, lastSegment(cwd), sessionId, cwd, 'local', turn.input, turn.output, turn.cacheRead, 0, 0);
     }
     return { status: 'ok', key, table };
   } catch (error) {

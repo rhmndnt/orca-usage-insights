@@ -6,7 +6,7 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import { decodeTable, encodeTable } from '../core/table-codec.mjs';
 import { NameDict } from '../core/table.mjs';
-import { antigravityKey, findAntigravityFolders, loadSqlite, readAntigravityConversation } from './antigravity-db.mjs';
+import { antigravityKey, conversationContext, findAntigravityFolders, loadSqlite, readAntigravityConversation, readAntigravitySummaries } from './antigravity-db.mjs';
 import { isTurnedOff, pathFor } from './paths.mjs';
 
 const CACHE_VERSION = 1;
@@ -22,6 +22,7 @@ export function createAntigravitySource({
 } = {}) {
   const p = pathFor(platform);
   let dbs = new Map(); // database path -> { key, table, latest }
+  let summaries = new Map(); // data folder -> { key, rows }: its summaries database, read again only when it changes
   let loaded = false;
   let dirty = false;
 
@@ -72,6 +73,7 @@ export function createAntigravitySource({
       state = 'warning';
       if (!notes.includes(text)) notes.unshift(text);
     };
+    const parents = await summariesOf(found.dir);
     for (const db of found.dbs) {
       let key;
       try {
@@ -86,9 +88,13 @@ export function createAntigravitySource({
         warn('Antigravity database not found');
         continue;
       }
+      // The turns carry the session and folder, which come from the summaries and not from the conversation's
+      // own database, so they are part of the key: a conversation is read again when either one moved.
+      const { sessionId, cwd } = conversationContext(db.id, parents);
+      key = `${key}\n${sessionId}\n${cwd}`;
       let entry = dbs.get(db.path);
       if (!entry || entry.key !== key) {
-        const result = await readAntigravityConversation({ fs, path: db.path, id: db.id, key, names, sqlite });
+        const result = await readAntigravityConversation({ fs, path: db.path, id: db.id, key, names, sqlite, sessionId, cwd });
         if (result.status === 'ok') {
           out.changed = true;
           entry = { key, table: result.table, latest: maxMs(result.table) };
@@ -128,9 +134,29 @@ export function createAntigravitySource({
     }));
   }
 
+  // Parent and workspace folder of every conversation in a data folder. Without a summaries file, or when it
+  // cannot be read, every conversation stands alone until the next scan.
+  async function summariesOf(dir) {
+    const path = pathFor(platform).join(dir, 'conversation_summaries.db');
+    let key = null;
+    try {
+      key = await antigravityKey({ fs, path });
+    } catch {}
+    const known = summaries.get(dir);
+    if (known && known.key === key) return known.rows;
+    if (key === null) {
+      summaries.set(dir, { key, rows: new Map() });
+      return summaries.get(dir).rows;
+    }
+    const result = await readAntigravitySummaries({ path, sqlite });
+    if (result.ok) summaries.set(dir, { key, rows: result.rows });
+    return result.ok ? result.rows : (known?.rows ?? result.rows);
+  }
+
   function reset() {
     if (dbs.size > 0) dirty = true;
     dbs = new Map();
+    summaries = new Map();
     loaded = true;
   }
 
