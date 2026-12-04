@@ -1,0 +1,149 @@
+// Antigravity keeps one SQLite database per conversation under `<data folder>/conversations`. This module
+// finds them and turns each `gen_metadata` row (one model call, a turn) into a usage record. Local only,
+// read-only, and `node:sqlite` is loaded lazily, so an older Node keeps the rest of the plugin working.
+// The on-disk format was checked against many real conversations; the field meanings are noted where used.
+import os from 'node:os';
+import { RecordTable } from '../core/table.mjs';
+import { bytesField, numberField, readFields, stringField } from './antigravity-proto.mjs';
+import { homeDir, pathFor } from './paths.mjs';
+
+const MIN_YEAR = 2020;
+const CONVERSATION_DB = /^(.+)\.db$/;
+// The base model name never carries an effort suffix; this only guards against one appearing.
+const EFFORT_SUFFIX = /-(minimal|low|medium|high|xhigh)$/;
+
+// `{ dir, conversations, dbs, missing }`: the IDE data folder and its conversation databases. Only regular
+// `<id>.db` files count: WAL and shared-memory files, `.meta` files, `subagents/` and encrypted `.pb`
+// files are other things that live next to them.
+export async function findAntigravityConversations({ fs, platform = process.platform, env = process.env, home = os.homedir() } = {}) {
+  const p = pathFor(platform);
+  const dir = p.join(homeDir({ platform, env, home }), '.gemini', 'antigravity');
+  const conversations = p.join(dir, 'conversations');
+  let entries;
+  try {
+    entries = await fs.readdir(conversations, { withFileTypes: true });
+  } catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return { dir, conversations, dbs: [], missing: true };
+    throw error;
+  }
+  const dbs = entries
+    .filter((entry) => entry.isFile() || entry.isSymbolicLink())
+    .map((entry) => ({ name: entry.name, id: CONVERSATION_DB.exec(entry.name)?.[1] }))
+    .filter((entry) => entry.id !== undefined)
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((entry) => ({ path: p.join(conversations, entry.name), id: entry.id }));
+  return { dir, conversations, dbs, missing: false };
+}
+
+// Stat key for a conversation database plus its WAL file, which can hold the newest turns. Null when the
+// database is missing. The shared-memory file is coordination state, not data.
+export async function antigravityKey({ fs, path }) {
+  const parts = [];
+  for (const suffix of ['', '-wal']) {
+    try {
+      const st = await fs.stat(path + suffix);
+      parts.push(`${st.mtimeMs}:${st.size}`);
+    } catch (error) {
+      if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') {
+        if (suffix === '') return null;
+        parts.push('');
+      } else {
+        throw error;
+      }
+    }
+  }
+  return parts.join('|');
+}
+
+export async function loadSqlite() {
+  return (await import('node:sqlite')).DatabaseSync;
+}
+
+// Reads one conversation into a table of turns, and how many rows could not be decoded. `status` is 'ok', 'missing' (no database), 'unsupported'
+// (no `node:sqlite`) or 'error'. Whole-conversation reads: a conversation is small next to a transcript.
+export async function readAntigravityConversation({ fs, path, id, key, names, sqlite = loadSqlite } = {}) {
+  key ??= await antigravityKey({ fs, path });
+  if (key === null) return { status: 'missing', key };
+  let DatabaseSync;
+  try {
+    DatabaseSync = await sqlite();
+  } catch {
+    return { status: 'unsupported', key, error: 'node:sqlite is not available (Node 22.5 or newer is needed)' };
+  }
+  let db;
+  try {
+    db = new DatabaseSync(path, { readOnly: true });
+    db.exec('PRAGMA busy_timeout = 2000');
+    const table = new RecordTable(0, names);
+    let unreadable = 0;
+    const stepAt = db.prepare('SELECT metadata FROM steps WHERE idx = ?');
+    for (const row of db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx').all()) {
+      let turn;
+      try {
+        turn = decodeTurn(row.data);
+      } catch {
+        unreadable++; // a row this reader cannot decode: the format moved, the other rows still count
+        continue;
+      }
+      if (turn === null) continue;
+      const step = stepAt.get(turn.stepIndex + 1);
+      const ms = step ? stepTimeMs(step.metadata) : null;
+      if (!plausible(ms)) continue;
+      table.push(`antigravity:${id}:${row.idx}`, ms, 'antigravity', turn.model, '', id, '', 'local', turn.input, turn.output, turn.cacheRead, 0, 0);
+    }
+    return { status: 'ok', key, table, unreadable };
+  } catch (error) {
+    return { status: 'error', key, error: String(error?.message ?? error) };
+  } finally {
+    try {
+      db?.close();
+    } catch {}
+  }
+}
+
+// One gen_metadata blob: G.1 = M, M.4 = usage, M.19 = base model name, M.20 = key/value pairs.
+// Usage: 2 = input NET of cache, 3 = output INCLUDING thinking (9 is the thinking share of it, so it is not
+// added again), 5 = cache read. A count left out is zero. Null for a call that has no tokens yet, or no
+// step to take a time from.
+export function decodeTurn(blob) {
+  const message = bytesField(readFields(blob), 1);
+  if (message === undefined) return null;
+  const fields = readFields(message);
+  const usageBytes = bytesField(fields, 4);
+  if (usageBytes === undefined) return null;
+  const usage = readFields(usageBytes);
+  const input = numberField(usage, 2);
+  const output = numberField(usage, 3);
+  const cacheRead = numberField(usage, 5);
+  if (input + output + cacheRead === 0) return null;
+  const stepIndex = lastStepIndex(fields);
+  if (stepIndex === null) return null;
+  const model = (stringField(fields, 19) ?? '').replace(EFFORT_SUFFIX, '');
+  return { model: model || 'unknown', input, output, cacheRead, stepIndex };
+}
+
+// `last_step_index` in the key/value list names the step the call belongs to, one before its row in `steps`.
+function lastStepIndex(fields) {
+  for (const f of fields) {
+    if (f.field !== 20 || f.wire !== 2) continue;
+    const pair = readFields(f.value);
+    if (stringField(pair, 1) !== 'last_step_index') continue;
+    const value = Number(stringField(pair, 2));
+    return Number.isInteger(value) && value >= 0 ? value : null;
+  }
+  return null;
+}
+
+// A step's metadata field 1 is its creation time, a protobuf Timestamp { 1: seconds, 2: nanos }.
+function stepTimeMs(metadata) {
+  const stamp = metadata ? bytesField(readFields(metadata), 1) : undefined;
+  if (stamp === undefined) return null;
+  const fields = readFields(stamp);
+  return numberField(fields, 1) * 1000 + Math.floor(numberField(fields, 2) / 1e6);
+}
+
+function plausible(ms) {
+  const floor = Date.UTC(MIN_YEAR, 0, 1);
+  const ceiling = Date.UTC(new Date().getUTCFullYear() + 2, 0, 1);
+  return Number.isFinite(ms) && ms >= floor && ms < ceiling;
+}

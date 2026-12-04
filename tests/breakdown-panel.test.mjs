@@ -113,3 +113,9 @@ test('Sync leaves out prices that already match and counts them', async () => {
   assert.match(html, /\$18<span class="muted small">models\.dev \$19/)
   assert.match(html, /1 more price matches what you use now/)
 })
+
+test('not analysed words Antigravity like OpenCode', () => {
+  const html = notAnalysed({ ...view, totals: { ...view.totals, notAnalysed: [{ reason: 'antigravity', usd: 1.5, turns: 3 }] } })
+  assert.match(html, /Antigravity sessions/)
+  assert.match(html, /Antigravity usage still counts in the total/)
+})

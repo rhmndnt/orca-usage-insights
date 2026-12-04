@@ -1,5 +1,5 @@
 // Scanner adapter: walks Claude and Codex transcript roots and reads only what changed, and merges in
-// the database-backed sources (db-sources.mjs: OpenCode), which keep their own cache files.
+// the database-backed sources (db-sources.mjs: OpenCode, Antigravity), which keep their own cache files.
 // Stat-first: a file whose `mtimeMs:size` key is unchanged costs one stat and no reads.
 // Entries keep the parser per file, so records survive tails. The persisted cache stores
 // { key, offset, kind, ctx, state } per file; `offset` is the end of the last complete line.
@@ -9,7 +9,7 @@ import { createRecordStore } from '../core/record-store.mjs';
 import { NameDict } from '../core/table.mjs';
 import { PROVIDERS } from '../core/providers.mjs';
 import { MARKER_BYTES, createRecordsConsumer, markedLines } from './lines.mjs';
-import { opencodeDbSource } from './db-sources.mjs';
+import { antigravityDbSource, opencodeDbSource } from './db-sources.mjs';
 import { createParsePool } from './parse-pool.mjs';
 import { pathFor, rootSpecs } from './paths.mjs';
 import { listTranscripts, readTranscript } from './transcript-files.mjs';
@@ -18,6 +18,7 @@ export { markedLines };
 
 const CACHE_VERSION = 6;
 const OPENCODE_CACHE_FILE = 'opencode-cache-v1.json';
+const ANTIGRAVITY_CACHE_FILE = 'antigravity-cache-v1.json';
 // Earlier caches, read when there is no current one. Their Claude entries carry over unread (parsers convert
 // pre-columns states); Codex files are read again, as their keys predate turn-based identity.
 const LEGACY_CACHE_VERSIONS = new Set([4, 5]);
@@ -40,12 +41,13 @@ export function createScanner({
   cacheFile,
   legacyCacheFile = null, // a path or a list of paths, newest first
   opencodeCacheFile = cacheFile ? pathFor(platform).join(pathFor(platform).dirname(cacheFile), OPENCODE_CACHE_FILE) : null,
+  antigravityCacheFile = cacheFile ? pathFor(platform).join(pathFor(platform).dirname(cacheFile), ANTIGRAVITY_CACHE_FILE) : null,
   concurrency = 8,
   // Threads that parse files read whole for the first time (first open, rewritten files).
   // 0 parses on the calling thread. Tail reads always parse inline: they are small.
   threads = Math.min(6, Math.max(0, (os.availableParallelism?.() ?? os.cpus().length) - 1)),
   now = () => Date.now(),
-  // Database-backed sources scanned after OpenCode's, see db-sources.mjs. Tests inject doubles here.
+  // Database-backed sources scanned after OpenCode's and Antigravity's, see db-sources.mjs. Tests inject doubles here.
   dbSources = [],
 } = {}) {
   const p = pathFor(platform);
@@ -59,7 +61,11 @@ export function createScanner({
   const names = new NameDict();
   let store = createRecordStore({ names });
   // Database-backed sources are a second kind of source; their tables intern into the same dictionary.
-  const databases = [opencodeDbSource({ platform, env, home, fs, names, cacheFile: opencodeCacheFile }), ...dbSources];
+  const databases = [
+    opencodeDbSource({ platform, env, home, fs, names, cacheFile: opencodeCacheFile }),
+    antigravityDbSource({ platform, env, home, fs, names, cacheFile: antigravityCacheFile }),
+    ...dbSources,
+  ];
   let extra = { claude: [], codex: [], disabled: [] }; // folders from settings, see setExtraRoots
   let extraKey = '[[],[],[]]';
   let rootsGen = 0;

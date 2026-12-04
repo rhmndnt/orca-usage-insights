@@ -173,6 +173,7 @@ test('manifest is the trusted worker with exactly the declared keys', () => {
   const allowedTop = ['manifestVersion', 'id', 'name', 'version', 'execution', 'description', 'author', 'license', 'repository', 'icon', 'cover', 'screenshots', 'engines', 'pluginApi', 'main', 'contributes', 'capabilities']
   assert.deepEqual(Object.keys(manifest).filter((k) => !allowedTop.includes(k)), [], 'no unknown top-level keys')
   assert.equal(manifest.manifestVersion, 2)
+  assert.match(manifest.description, /Antigravity/)
   assert.equal(manifest.id, 'usage-insights')
   assert.equal(manifest.publisher, undefined, 'publisher is derived from the repo owner')
   assert.equal(manifest.execution, 'trusted-worker')

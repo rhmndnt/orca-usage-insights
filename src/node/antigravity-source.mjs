@@ -1,0 +1,177 @@
+// Antigravity as a source of usage records, built the way OpenCode's is (opencode-source.mjs): the unit is a
+// database, here one per conversation. Stat first, read only databases that changed, keep each conversation's
+// table across restarts in the source's own cache file. The scanner calls scan() once per run.
+// This slice reads the IDE's data folder as one source; more folders add their own entries to `folders`.
+import fsp from 'node:fs/promises';
+import os from 'node:os';
+import { decodeTable, encodeTable } from '../core/table-codec.mjs';
+import { NameDict } from '../core/table.mjs';
+import { antigravityKey, findAntigravityConversations, loadSqlite, readAntigravityConversation } from './antigravity-db.mjs';
+import { isTurnedOff, pathFor } from './paths.mjs';
+
+const CACHE_VERSION = 1;
+
+export function createAntigravitySource({
+  platform = process.platform,
+  env = process.env,
+  home = os.homedir(),
+  fs = fsp,
+  names = new NameDict(),
+  cacheFile = null,
+  sqlite = loadSqlite, // `() => Promise<DatabaseSync class>`; tests swap it to count opens or to fail
+} = {}) {
+  const p = pathFor(platform);
+  let dbs = new Map(); // database path -> { key, table, latest }
+  let loaded = false;
+  let dirty = false;
+
+  return { scan, flush, reset };
+
+  // `{ sources, folders, files, errors, changed }`. A machine without an Antigravity folder has no folder entry.
+  // `disabled` is the turned-off list from settings; a turned-off folder keeps its tables in memory, so
+  // turning it on again reads nothing that did not change.
+  async function scan({ disabled = [] } = {}) {
+    const out = { sources: [], folders: [], files: 0, errors: 0, changed: false };
+    let found;
+    try {
+      found = await findAntigravityConversations({ fs, platform, env, home });
+    } catch (error) {
+      out.errors++;
+      out.folders.push(folder({ path: 'antigravity', state: 'warning', message: `Cannot list Antigravity data (${error?.code ?? 'error'})` }));
+      return out;
+    }
+    if (found.missing) return out;
+    // Loaded once a data folder exists, so a machine without Antigravity never opens the cache file.
+    if (!loaded) {
+      loaded = true;
+      await loadCache();
+    }
+    if (isTurnedOff(found.dir, disabled, platform)) {
+      out.folders.push(folder({ path: found.dir, state: 'off' }));
+      return out;
+    }
+    const seen = new Set();
+    let records = 0;
+    let latest = -Infinity;
+    let state = found.dbs.length === 0 ? 'empty' : 'ok';
+    let message = null;
+    const warn = (text) => {
+      state = 'warning';
+      message ??= text;
+    };
+    for (const db of found.dbs) {
+      seen.add(db.path);
+      let key;
+      try {
+        key = await antigravityKey({ fs, path: db.path });
+      } catch {
+        out.errors++;
+        warn('Some Antigravity data could not be read');
+        continue;
+      }
+      if (key === null) {
+        if (dbs.delete(db.path)) out.changed = dirty = true;
+        warn('Antigravity database not found');
+        continue;
+      }
+      let entry = dbs.get(db.path);
+      if (!entry || entry.key !== key) {
+        const result = await readAntigravityConversation({ fs, path: db.path, id: db.id, key, names, sqlite });
+        if (result.status === 'ok') {
+          out.changed = true;
+          entry = { key, table: result.table, latest: maxMs(result.table) };
+          dbs.set(db.path, entry);
+          dirty = true;
+        } else if (result.status === 'missing') {
+          if (dbs.delete(db.path)) out.changed = dirty = true;
+          continue;
+        } else if (result.status === 'unsupported') {
+          warn(result.error);
+        } else {
+          out.errors++;
+          warn('Some Antigravity data could not be read');
+        }
+      }
+      // On a transient read failure the last good table stays, so usage never flickers out of the totals.
+      if (!entry) continue;
+      out.sources.push({ id: db.path, table: entry.table });
+      out.files++;
+      records += entry.table.length;
+      if (entry.latest > latest) latest = entry.latest;
+    }
+    for (const path of [...dbs.keys()]) {
+      if (seen.has(path)) continue;
+      dbs.delete(path);
+      out.changed = dirty = true;
+    }
+    out.folders.push(folder({
+      path: found.dir,
+      state,
+      files: out.files,
+      records,
+      latestRecordAt: latest > -Infinity ? new Date(latest).toISOString() : null,
+      message,
+    }));
+    return out;
+  }
+
+  function reset() {
+    if (dbs.size > 0) dirty = true;
+    dbs = new Map();
+    loaded = true;
+  }
+
+  // Writes the tables when something changed since the last write. The scanner calls it with its own save.
+  async function flush() {
+    if (!cacheFile || !dirty) return;
+    dirty = false;
+    const out = {};
+    for (const [path, e] of dbs) out[path] = { key: e.key, table: encodeTable(e.table) };
+    const tmp = `${cacheFile}.${process.pid}.tmp`;
+    try {
+      await fs.mkdir(p.dirname(cacheFile), { recursive: true });
+      await fs.writeFile(tmp, JSON.stringify({ version: CACHE_VERSION, dbs: out }));
+      await fs.rename(tmp, cacheFile);
+    } catch (error) {
+      dirty = true;
+      await fs.unlink(tmp).catch(() => {});
+      throw error;
+    }
+  }
+
+  // A database whose stat key still matches its cached one is not opened at all after a restart.
+  async function loadCache() {
+    if (!cacheFile) return;
+    let raw;
+    try {
+      raw = JSON.parse(await fs.readFile(cacheFile, 'utf8'));
+    } catch {
+      return;
+    }
+    if (raw?.version !== CACHE_VERSION || !isObject(raw.dbs)) return;
+    for (const [path, e] of Object.entries(raw.dbs)) {
+      if (!isObject(e) || typeof e.key !== 'string') continue;
+      let table;
+      try {
+        table = decodeTable(e.table, names);
+      } catch {
+        continue;
+      }
+      dbs.set(path, { key: e.key, table, latest: maxMs(table) });
+    }
+  }
+}
+
+function folder({ path, state, files = 0, records = 0, latestRecordAt = null, message = null }) {
+  return { path, kind: 'antigravity', source: 'default', state, files, records, latestRecordAt, ...(message ? { message } : {}) };
+}
+
+function maxMs(table) {
+  let max = -Infinity;
+  for (let i = 0; i < table.length; i++) if (table.ms[i] > max) max = table.ms[i];
+  return max;
+}
+
+function isObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
