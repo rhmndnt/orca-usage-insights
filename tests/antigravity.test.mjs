@@ -495,3 +495,155 @@ sqliteTest('the warning and the encrypted count show together, and a repaired co
   await fsp.rm(file);
   assert.equal(antigravityFolder(await scanner.scan({ force: true })).state, 'ok');
 });
+
+// Scanner-seam cache tests: a "restart" is a new scanner over the same cache folder. `fs.stat` can be pinned per path
+// so a database can be rewritten (or ruined) without its stat key moving.
+const ID_B = '99999999-8888-7777-6666-555555555555';
+
+function cachedScanner(base, { pinned = new Map(), reads = [] } = {}) {
+  const fs = {
+    ...fsp,
+    stat: async (file) => (pinned.has(file) ? pinned.get(file) : fsp.stat(file)),
+    readFile: async (file, ...rest) => {
+      reads.push(file);
+      return fsp.readFile(file, ...rest);
+    },
+  };
+  return scannerFor(base, { fs, cacheFile: path.join(base, 'cache', 'usage.json') });
+}
+
+// One scan by a fresh scanner, saved before returning so no save timer outlives the test.
+async function restartAndScan(base, options) {
+  const scanner = cachedScanner(base, options);
+  const result = await scanner.scan();
+  await scanner.flush();
+  return result;
+}
+
+const antigravityCachePath =(base) => path.join(base, 'cache', 'antigravity-cache-v1.json');
+
+async function twoConversations(base) {
+  const dir = await ideFolder(base);
+  const a = path.join(dir, 'conversations', `${ID}.db`);
+  const b = path.join(dir, 'conversations', `${ID_B}.db`);
+  createConversation(a, { turns: [genBlob({ stepIndex: 0, input: 10, output: 5 })], steps: [{ idx: 1, ms: T0 }] });
+  createConversation(b, { turns: [genBlob({ stepIndex: 0, input: 20, output: 5 })], steps: [{ idx: 1, ms: T0 + 1000 }] });
+  return { dir, a, b };
+}
+
+function addTurn(file, { input }) {
+  const db = new DatabaseSync(file);
+  db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (1, ?)').run(genBlob({ stepIndex: 1, input, output: 1 }));
+  db.prepare('INSERT INTO steps (idx, step_type, status, metadata) VALUES (2, 15, 3, ?)').run(stepMetadata(T0 + 2000));
+  db.close();
+}
+
+const inputs = (result) => result.records.toRecords().map((r) => r.input).sort((x, y) => x - y);
+const later = (file) => fsp.utimes(file, new Date(Date.now() + 5_000), new Date(Date.now() + 5_000));
+
+sqliteTest('after a restart an unchanged conversation is not opened and a changed one is read again', async (t) => {
+  const base = await temp(t);
+  const { a, b } = await twoConversations(base);
+  const pinned = new Map([[a, { mtimeMs: 1, size: 1 }]]);
+
+  const first = cachedScanner(base, { pinned });
+  assert.deepEqual(inputs(await first.scan()), [10, 20]);
+  await first.flush();
+
+  await fsp.writeFile(a, 'not a database'); // unreadable from here on: only the cache can answer for it
+  addTurn(b, { input: 7 });
+  await later(b);
+
+  const second = await restartAndScan(base, { pinned });
+  assert.equal(second.errors, 0, 'the unchanged conversation was never opened');
+  assert.deepEqual(inputs(second), [7, 10, 20]);
+});
+
+sqliteTest('a conversation whose WAL changed is read again even when its database file did not', async (t) => {
+  const base = await temp(t);
+  const { a } = await twoConversations(base);
+  const pinned = new Map([[a, { mtimeMs: 1, size: 1 }], [`${a}-wal`, { mtimeMs: 2, size: 0 }]]);
+
+  const first = cachedScanner(base, { pinned });
+  assert.deepEqual(inputs(await first.scan()), [10, 20]);
+  await first.flush();
+
+  addTurn(a, { input: 7 });
+  const unchanged = await restartAndScan(base, { pinned });
+  assert.deepEqual(inputs(unchanged), [10, 20], 'same stats: still answered from the cache');
+
+  pinned.set(`${a}-wal`, { mtimeMs: 3, size: 4096 });
+  const changed = await restartAndScan(base, { pinned });
+  assert.deepEqual(inputs(changed), [7, 10, 20]);
+});
+
+sqliteTest('a conversation deleted while Orca was closed drops its turns, and stays gone on the next restart', async (t) => {
+  const base = await temp(t);
+  const { b } = await twoConversations(base);
+
+  const first = cachedScanner(base);
+  assert.deepEqual(inputs(await first.scan()), [10, 20]);
+  await first.flush();
+
+  await fsp.rm(b);
+  const second = cachedScanner(base);
+  assert.deepEqual(inputs(await second.scan()), [10]);
+  await second.flush();
+
+  assert.deepEqual(inputs(await restartAndScan(base)), [10]);
+});
+
+sqliteTest('turning the folder off and on again reads only the conversations that changed meanwhile', async (t) => {
+  const base = await temp(t);
+  const { dir, a, b } = await twoConversations(base);
+  const pinned = new Map([[a, { mtimeMs: 1, size: 1 }]]);
+
+  const scanner = cachedScanner(base, { pinned });
+  assert.deepEqual(inputs(await scanner.scan()), [10, 20]);
+
+  scanner.setExtraRoots({ disabled: [dir] });
+  assert.equal((await scanner.scan({ force: true })).records.length, 0);
+
+  await fsp.writeFile(a, 'not a database');
+  addTurn(b, { input: 7 });
+  await later(b);
+
+  scanner.setExtraRoots({ disabled: [] });
+  const on = await scanner.scan({ force: true });
+  assert.equal(on.errors, 0, 'the unchanged conversation was not opened');
+  assert.deepEqual(inputs(on), [7, 10, 20]);
+  await scanner.flush();
+});
+
+sqliteTest('a cache file that is corrupt, or of another version, is ignored and every conversation is read again', async (t) => {
+  for (const damage of [
+    async (file) => fsp.writeFile(file, '{ not json'),
+    async (file) => fsp.writeFile(file, JSON.stringify({ ...JSON.parse(await fsp.readFile(file, 'utf8')), version: 99 })),
+  ]) {
+    const base = await temp(t);
+    const { a } = await twoConversations(base);
+    const pinned = new Map([[a, { mtimeMs: 1, size: 1 }]]);
+
+    const first = cachedScanner(base, { pinned });
+    await first.scan();
+    await first.flush();
+    addTurn(a, { input: 7 }); // same stat key: a trusted cache would not show this turn
+    await damage(antigravityCachePath(base));
+
+    const second = await restartAndScan(base, { pinned });
+    assert.deepEqual(inputs(second), [7, 10, 20]);
+  }
+});
+
+sqliteTest('without an Antigravity folder the cache file is never opened', async (t) => {
+  const base = await temp(t);
+  await fsp.mkdir(path.join(base, 'cache'), { recursive: true });
+  await fsp.writeFile(antigravityCachePath(base), '{}');
+  const reads = [];
+
+  const scanner = cachedScanner(base, { reads });
+  await scanner.scan();
+  await scanner.flush();
+  assert.equal(reads.some((file) => file.includes('antigravity-cache')), false);
+  assert.equal(await fsp.readFile(antigravityCachePath(base), 'utf8'), '{}', 'and it is not rewritten either');
+});
