@@ -11,12 +11,17 @@ const MIN_YEAR = 2020;
 // Orca's chat folders for Antigravity: `antigravity-chat`, `antigravity-agy-chat`.
 const ORCA_CHAT_HOME = /^antigravity(-.+)?-chat$/;
 const CONVERSATION_DB = /^(.+)\.db$/;
+// Older Antigravity versions wrote a conversation as one encrypted `<id>.pb` file. It cannot be read.
+const ENCRYPTED_CONVERSATION = /^.+\.pb$/;
+// What SQLite says about a file that is not the database this reader expects: the format moved.
+const FORMAT_DRIFT = /not a database|no such (table|column)|malformed database schema/i;
 // The base model name never carries an effort suffix; this only guards against one appearing.
 const EFFORT_SUFFIX = /-(minimal|low|medium|high|xhigh)$/;
 
-// `{ dir, conversations, dbs, missing }`: the IDE data folder and its conversation databases. Only regular
-// `<id>.db` files count: WAL and shared-memory files, `.meta` files, `subagents/` and encrypted `.pb`
-// files are other things that live next to them.
+// `{ dir, conversations, dbs, pbCount, missing }`: one data folder (`dir`, the IDE's by default) and its
+// conversation databases. Only regular `<id>.db` files count: WAL and shared-memory files, `.meta` files and
+// `subagents/` are other things that live next to them. The encrypted `.pb` conversations are only counted,
+// so the gap shows.
 export async function findAntigravityConversations({ fs, platform = process.platform, env = process.env, home = os.homedir(), dir: given } = {}) {
   const p = pathFor(platform);
   const dir = given ?? p.join(homeDir({ platform, env, home }), '.gemini', 'antigravity');
@@ -25,16 +30,17 @@ export async function findAntigravityConversations({ fs, platform = process.plat
   try {
     entries = await fs.readdir(conversations, { withFileTypes: true });
   } catch (error) {
-    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return { dir, conversations, dbs: [], missing: true };
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return { dir, conversations, dbs: [], pbCount: 0, missing: true };
     throw error;
   }
-  const dbs = entries
-    .filter((entry) => entry.isFile() || entry.isSymbolicLink())
+  const files = entries.filter((entry) => entry.isFile() || entry.isSymbolicLink());
+  const pbCount = files.filter((entry) => ENCRYPTED_CONVERSATION.test(entry.name)).length;
+  const dbs = files
     .map((entry) => ({ name: entry.name, id: CONVERSATION_DB.exec(entry.name)?.[1] }))
     .filter((entry) => entry.id !== undefined)
     .sort((a, b) => a.name.localeCompare(b.name))
     .map((entry) => ({ path: p.join(conversations, entry.name), id: entry.id }));
-  return { dir, conversations, dbs, missing: false };
+  return { dir, conversations, dbs, pbCount, missing: false };
 }
 
 // Every Antigravity data folder on this machine that counts as a source: the IDE's and the CLI's under
@@ -98,8 +104,10 @@ export async function loadSqlite() {
   return (await import('node:sqlite')).DatabaseSync;
 }
 
-// Reads one conversation into a table of turns, and how many rows could not be decoded. `status` is 'ok', 'missing' (no database), 'unsupported'
-// (no `node:sqlite`) or 'error'. Whole-conversation reads: a conversation is small next to a transcript.
+// Reads one conversation into a table of turns. `status` is 'ok', 'missing' (no database), 'unsupported'
+// (no `node:sqlite`), 'drift' (the file is not in the format this reader knows: no such tables, or a usage blob
+// that does not decode, so the conversation is left out) or 'error'. A 0-byte database has no tables yet and is
+// an empty conversation, not drift. Whole-conversation reads: a conversation is small next to a transcript.
 export async function readAntigravityConversation({ fs, path, id, key, names, sqlite = loadSqlite } = {}) {
   key ??= await antigravityKey({ fs, path });
   if (key === null) return { status: 'missing', key };
@@ -111,18 +119,17 @@ export async function readAntigravityConversation({ fs, path, id, key, names, sq
   }
   let db;
   try {
+    if ((await fs.stat(path)).size === 0) return { status: 'ok', key, table: new RecordTable(0, names) };
     db = new DatabaseSync(path, { readOnly: true });
     db.exec('PRAGMA busy_timeout = 2000');
     const table = new RecordTable(0, names);
-    let unreadable = 0;
     const stepAt = db.prepare('SELECT metadata FROM steps WHERE idx = ?');
     for (const row of db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx').all()) {
       let turn;
       try {
         turn = decodeTurn(row.data);
-      } catch {
-        unreadable++; // a row this reader cannot decode: the format moved, the other rows still count
-        continue;
+      } catch (error) {
+        return { status: 'drift', key, error: `usage blob did not decode: ${error?.message ?? error}` };
       }
       if (turn === null) continue;
       const step = stepAt.get(turn.stepIndex + 1);
@@ -130,9 +137,10 @@ export async function readAntigravityConversation({ fs, path, id, key, names, sq
       if (!plausible(ms)) continue;
       table.push(`antigravity:${id}:${row.idx}`, ms, 'antigravity', turn.model, '', id, '', 'local', turn.input, turn.output, turn.cacheRead, 0, 0);
     }
-    return { status: 'ok', key, table, unreadable };
+    return { status: 'ok', key, table };
   } catch (error) {
-    return { status: 'error', key, error: String(error?.message ?? error) };
+    const reason = String(error?.message ?? error);
+    return { status: FORMAT_DRIFT.test(reason) ? 'drift' : 'error', key, error: reason };
   } finally {
     try {
       db?.close();
