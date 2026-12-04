@@ -3,63 +3,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fsp from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { createAntigravitySource } from '../src/node/antigravity-source.mjs';
 import { createScanner } from '../src/node/scan.mjs';
-
-let DatabaseSync = null;
-try {
-  ({ DatabaseSync } = await import('node:sqlite'));
-} catch {}
-const sqliteTest = DatabaseSync
-  ? test
-  : (name, fn) => test(name, { skip: 'node:sqlite unavailable' }, fn);
-
-// A conversation database with one model call, hand-encoded as Antigravity writes it.
-const varint = (n) => {
-  const out = [];
-  let v = BigInt(n);
-  while (v > 0x7fn) {
-    out.push(Number(v & 0x7fn) | 0x80);
-    v >>= 7n;
-  }
-  out.push(Number(v));
-  return Buffer.from(out);
-};
-const tag = (field, wire) => varint((field << 3) | wire);
-const num = (field, value) => Buffer.concat([tag(field, 0), varint(value)]);
-const len = (field, payload) => {
-  const buf = typeof payload === 'string' ? Buffer.from(payload, 'utf8') : payload;
-  return Buffer.concat([tag(field, 2), varint(buf.length), buf]);
-};
-const T0 = Date.UTC(2026, 10, 20, 9, 30, 0, 250);
-
-function createConversation(file, { input = 10 } = {}) {
-  const usage = Buffer.concat([num(2, input), num(3, 5)]);
-  const pair = len(20, Buffer.concat([len(1, 'last_step_index'), len(2, '0')]));
-  const blob = len(1, Buffer.concat([len(4, usage), len(19, 'gemini-4-carbon'), pair]));
-  const stepMetadata = len(1, Buffer.concat([num(1, Math.floor(T0 / 1000)), num(2, (T0 % 1000) * 1_000_000)]));
-  const db = new DatabaseSync(file);
-  db.exec(`
-    CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob, size integer NOT NULL DEFAULT 0);
-    CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, status integer NOT NULL DEFAULT 0, metadata blob);
-  `);
-  db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (0, ?)').run(blob);
-  db.prepare('INSERT INTO steps (idx, step_type, status, metadata) VALUES (1, 15, 3, ?)').run(stepMetadata);
-  db.close();
-}
-
-async function temp(t) {
-  const base = await fsp.realpath(await fsp.mkdtemp(path.join(os.tmpdir(), 'usage-antigravity-sources-')));
-  t.after(() => fsp.rm(base, { recursive: true, force: true }));
-  return base;
-}
+import { createSummaries, goodConversation, sqliteTest, temp } from './antigravity-fixtures.mjs';
 
 // A data folder holding one conversation database per id.
 async function dbFolder(dir, ids = ['11111111-2222-3333-4444-555555555555'], input = 10) {
   await fsp.mkdir(path.join(dir, 'conversations'), { recursive: true });
-  for (const id of ids) createConversation(path.join(dir, 'conversations', `${id}.db`), { input });
+  for (const id of ids) goodConversation(path.join(dir, 'conversations', `${id}.db`), { input });
   return dir;
 }
 
@@ -124,14 +76,6 @@ sqliteTest('each source is turned off on its own and the others stay counted', a
 
 // The summaries database sits in each data folder, next to `conversations/`: CLI and Orca chat conversations
 // get their session and project from their own folder's file, not from the IDE's.
-function createSummaries(file, rows) {
-  const db = new DatabaseSync(file);
-  db.exec('CREATE TABLE conversation_summaries(conversation_id text PRIMARY KEY, workspace_uris text NOT NULL, last_modified_time text NOT NULL DEFAULT \'\', last_user_input_time text NOT NULL DEFAULT \'\', parent_conversation_id text NOT NULL DEFAULT \'\', nesting_depth integer NOT NULL DEFAULT 0)');
-  for (const row of rows) {
-    db.prepare('INSERT INTO conversation_summaries (conversation_id, workspace_uris, parent_conversation_id, nesting_depth) VALUES (?, ?, ?, ?)').run(row.id, JSON.stringify(row.uris), row.parent ?? '', row.depth ?? 0);
-  }
-  db.close();
-}
 
 sqliteTest('the CLI and Orca chat sources read sessions and projects from their own summaries', async (t) => {
   const base = await temp(t);
