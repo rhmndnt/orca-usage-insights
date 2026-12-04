@@ -682,6 +682,30 @@ test('skipped compressed files show on the This machine status', async () => {
   await worker.stop();
 });
 
+test('database read errors are worded as databases, apart from unreadable transcript files', async () => {
+  const mock = mockOrca();
+  const folder = path.join(os.tmpdir(), 'usage-antigravity');
+  const scanner = fakeScanner(() =>
+    result([usageRecord()], false, {
+      errors: 3,
+      databaseErrors: 2,
+      folders: [{ path: folder, kind: 'antigravity', state: 'ok', files: 3, records: 4, encrypted: 2 }],
+    }),
+  );
+  const worker = startWorker(mock.orca, scanner, { now: NOON, pollMs: 60_000 });
+  await worker.ready;
+  const [local, antigravity] = (await mock.handlers.get('usage.report')({})).sources;
+  assert.equal(local.message, '1 transcript file could not be read; 2 databases could not be read');
+  assert.equal(antigravity.encrypted, 2);
+  await worker.stop();
+
+  const only = mockOrca();
+  const databasesOnly = startWorker(only.orca, fakeScanner(() => result([usageRecord()], false, { errors: 1, databaseErrors: 1 })), { now: NOON, pollMs: 60_000 });
+  await databasesOnly.ready;
+  assert.equal((await only.handlers.get('usage.report')({})).sources[0].message, '1 database could not be read');
+  await databasesOnly.stop();
+});
+
 test('scope worktrees keeps only worktree workspaces, with case-insensitive matching on win32', async () => {
   const wt = path.join(os.tmpdir(), 'wt-a');
   const mock = mockOrca({

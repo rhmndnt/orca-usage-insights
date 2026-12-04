@@ -1,5 +1,5 @@
 // Scanner adapter: walks Claude and Codex transcript roots and reads only what changed, and merges in
-// the database-backed sources (db-sources.mjs: OpenCode, Antigravity), which keep their own cache files.
+// the database-backed sources (db-sources.mjs and antigravity-source.mjs), which keep their own cache files.
 // Stat-first: a file whose `mtimeMs:size` key is unchanged costs one stat and no reads.
 // Entries keep the parser per file, so records survive tails. The persisted cache stores
 // { key, offset, kind, ctx, state } per file; `offset` is the end of the last complete line.
@@ -9,7 +9,8 @@ import { createRecordStore } from '../core/record-store.mjs';
 import { NameDict } from '../core/table.mjs';
 import { PROVIDERS } from '../core/providers.mjs';
 import { MARKER_BYTES, createRecordsConsumer, markedLines } from './lines.mjs';
-import { antigravityDbSource, opencodeDbSource } from './db-sources.mjs';
+import { createAntigravitySource } from './antigravity-source.mjs';
+import { opencodeDbSource } from './db-sources.mjs';
 import { createParsePool } from './parse-pool.mjs';
 import { pathFor, rootSpecs } from './paths.mjs';
 import { listTranscripts, readTranscript } from './transcript-files.mjs';
@@ -47,7 +48,7 @@ export function createScanner({
   // 0 parses on the calling thread. Tail reads always parse inline: they are small.
   threads = Math.min(6, Math.max(0, (os.availableParallelism?.() ?? os.cpus().length) - 1)),
   now = () => Date.now(),
-  // Database-backed sources scanned after OpenCode's and Antigravity's, see db-sources.mjs. Tests inject doubles here.
+  // Database-backed sources scanned after OpenCode's and Antigravity's (db-sources.mjs). Tests inject doubles here.
   dbSources = [],
 } = {}) {
   const p = pathFor(platform);
@@ -63,7 +64,7 @@ export function createScanner({
   // Database-backed sources are a second kind of source; their tables intern into the same dictionary.
   const databases = [
     opencodeDbSource({ platform, env, home, fs, names, cacheFile: opencodeCacheFile }),
-    antigravityDbSource({ platform, env, home, fs, names, cacheFile: antigravityCacheFile }),
+    createAntigravitySource({ platform, env, home, fs, names, cacheFile: antigravityCacheFile }),
     ...dbSources,
   ];
   let extra = { claude: [], codex: [], disabled: [] }; // folders from settings, see setExtraRoots
@@ -162,9 +163,11 @@ export function createScanner({
       refreshFile(run, file, stats.get(file.path)).catch((error) => countFileError(run, file.path, error)),
     );
     const dbRuns = [];
+    let databaseErrors = 0;
     for (const source of databases) {
       const dbRun = await source.scan({ force, disabled: folderSpecs.disabled });
       run.errors += dbRun.errors;
+      databaseErrors += dbRun.errors;
       if (dbRun.changed) run.changed = true;
       dbRuns.push(dbRun);
     }
@@ -206,6 +209,7 @@ export function createScanner({
       names,
       files: found.length + dbRuns.reduce((sum, dbRun) => sum + dbRun.files, 0),
       errors: run.errors,
+      databaseErrors, // the part of errors that came from database sources, not transcript files
       changed: run.changed,
       folders: statuses,
       skipped: run.skipped,
@@ -490,8 +494,8 @@ function listOfStrings(value) {
   return Array.isArray(value) ? value.filter((item) => typeof item === 'string' && item !== '') : [];
 }
 
-function publicFolder({ path, kind, source, state, files, records, latestRecordAt, message }) {
-  return { path, kind, source, state, files, records, latestRecordAt, ...(message ? { message } : {}) };
+function publicFolder({ path, kind, source, state, files, records, latestRecordAt, message, encrypted }) {
+  return { path, kind, source, state, files, records, latestRecordAt, ...(message ? { message } : {}), ...(encrypted ? { encrypted } : {}) };
 }
 
 

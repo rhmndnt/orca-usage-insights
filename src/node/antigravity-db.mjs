@@ -18,19 +18,16 @@ const FORMAT_DRIFT = /not a database|no such (table|column)|malformed database s
 // The base model name never carries an effort suffix; this only guards against one appearing.
 const EFFORT_SUFFIX = /-(minimal|low|medium|high|xhigh)$/;
 
-// `{ dir, conversations, dbs, pbCount, missing }`: one data folder (`dir`, the IDE's by default) and its
-// conversation databases. Only regular `<id>.db` files count: WAL and shared-memory files, `.meta` files and
-// `subagents/` are other things that live next to them. The encrypted `.pb` conversations are only counted,
-// so the gap shows.
-export async function findAntigravityConversations({ fs, platform = process.platform, env = process.env, home = os.homedir(), dir: given } = {}) {
-  const p = pathFor(platform);
-  const dir = given ?? p.join(homeDir({ platform, env, home }), '.gemini', 'antigravity');
+// `{ dbs, pbCount }` of one data folder's `conversations` folder (none when it does not exist). Only regular
+// `<id>.db` files count: WAL and shared-memory files, `.meta` files and `subagents/` are other things that live
+// next to them. The encrypted `.pb` conversations are only counted, so the gap shows.
+async function listConversations({ fs, p, dir }) {
   const conversations = p.join(dir, 'conversations');
   let entries;
   try {
     entries = await fs.readdir(conversations, { withFileTypes: true });
   } catch (error) {
-    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return { dir, conversations, dbs: [], pbCount: 0, missing: true };
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return { dbs: [], pbCount: 0 };
     throw error;
   }
   const files = entries.filter((entry) => entry.isFile() || entry.isSymbolicLink());
@@ -40,7 +37,7 @@ export async function findAntigravityConversations({ fs, platform = process.plat
     .filter((entry) => entry.id !== undefined)
     .sort((a, b) => a.name.localeCompare(b.name))
     .map((entry) => ({ path: p.join(conversations, entry.name), id: entry.id }));
-  return { dir, conversations, dbs, pbCount, missing: false };
+  return { dbs, pbCount };
 }
 
 // Every Antigravity data folder on this machine that counts as a source: the IDE's and the CLI's under
@@ -48,7 +45,7 @@ export async function findAntigravityConversations({ fs, platform = process.plat
 // Orca's user data). The one qualification rule lives here: a folder is a source only when its
 // `conversations` folder holds at least one conversation database. Folders with only encrypted `.pb`
 // conversations (old IDE and backup folders), with none, or that do not exist are not sources.
-// `{ folders: [{ dir, source, conversations, dbs }], problems: [{ path, code }] }`; `problems` are folders
+// `{ folders: [{ dir, source, dbs, pbCount }], problems: [{ path, code }] }`; `problems` are folders
 // that exist but could not be listed.
 export async function findAntigravityFolders({ fs, platform = process.platform, env = process.env, home = os.homedir() } = {}) {
   const p = pathFor(platform);
@@ -71,8 +68,8 @@ export async function findAntigravityFolders({ fs, platform = process.platform, 
   const folders = [];
   for (const { dir, source } of candidates) {
     try {
-      const found = await findAntigravityConversations({ fs, platform, dir });
-      if (found.dbs.length > 0) folders.push({ ...found, source });
+      const found = await listConversations({ fs, p, dir });
+      if (found.dbs.length > 0) folders.push({ dir, source, ...found });
     } catch (error) {
       problems.push({ path: dir, code: error?.code ?? 'error' });
     }
@@ -220,13 +217,14 @@ export async function readAntigravityConversation({ fs, path, id, key, names, sq
 // One gen_metadata blob: G.1 = M, M.4 = usage, M.19 = base model name, M.20 = key/value pairs.
 // Usage: 2 = input NET of cache, 3 = output INCLUDING thinking (9 is the thinking share of it, so it is not
 // added again), 5 = cache read. A count left out is zero. Null for a call that has no tokens yet, or no
-// step to take a time from.
+// step to take a time from. A blob without the G.1 wrapper or the usage message is not this format, which
+// throws: every call in the real conversations has both, a call in progress only has them empty.
 export function decodeTurn(blob) {
   const message = bytesField(readFields(blob), 1);
-  if (message === undefined) return null;
+  if (message === undefined) throw new Error('no G.1 message');
   const fields = readFields(message);
   const usageBytes = bytesField(fields, 4);
-  if (usageBytes === undefined) return null;
+  if (usageBytes === undefined) throw new Error('no usage message (M.4)');
   const usage = readFields(usageBytes);
   const input = numberField(usage, 2);
   const output = numberField(usage, 3);

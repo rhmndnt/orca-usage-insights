@@ -21,9 +21,9 @@ const GEMINI_CURRENT = /^gemini-[3-9](?!.*-(?:tts|live|transcribe|translate|imag
 // OpenCode prices depend on the channel (Console or Go) and share model ids, so their catalog ids are
 // qualified. Google ids are plain.
 const CHANNELS = new Set(['opencode', 'opencode-go']);
-// Providers whose list omits a cache rate when it charges nothing for it (the OpenCode channels; Gemini has
-// no cache-write charge at all). A missing cache rate is no charge there, not an incomplete price.
-const FILL_CACHE = new Set([...CHANNELS, 'google']);
+// Cache slots a provider's list leaves out when it charges nothing for them: the OpenCode channels charge
+// nothing for either; Gemini has no cache-write charge at all. A missing cache read on Gemini is an incomplete price.
+const FREE_SLOTS = new Map([['opencode', ['cacheRead', 'write']], ['opencode-go', ['cacheRead', 'write']], ['google', ['write']]]);
 const PREFIX = /^(anthropic\/|openai\/|us\.anthropic\.|eu\.anthropic\.|anthropic\.)/;
 const SUFFIX = /(\[1m\]|-v\d+:\d+|@\d{8}|-\d{8})$/;
 const DATED = /^(.*)-\d{8}$/;
@@ -111,7 +111,7 @@ export function parseModelsDev(json, { ids, asOf = today(), source = 'manual', p
         errors.push({ id, provider, reason: 'no cost' });
         continue;
       }
-      const cost = readModelsDev(model.cost, { fillCache: FILL_CACHE.has(provider) });
+      const cost = readModelsDev(model.cost, { free: FREE_SLOTS.get(provider) });
       collect(build({ id, provider, ...cost, source, asOf }), { id, provider }, entries, errors);
     }
   }
@@ -156,12 +156,18 @@ function readLiteLLM(row, provider) {
     target[slot] = round6(value * 1e6);
   }
   // A tier size outside the catalog's bands could never be applied, so it is left out.
-  const fill = (slots) => (FILL_CACHE.has(provider) ? { ...slots, cacheRead: slots.cacheRead ?? 0, write: slots.write ?? 0 } : slots);
+  const fill = (slots) => withFree(slots, FREE_SLOTS.get(provider));
   const kept = [...tiers].filter(([above]) => PROMPT_BANDS.includes(above)).map(([above, slots]) => [above, fill(slots)]);
   return { base: fill(base), tiers: kept, unknown, invalid };
 }
 
-function readModelsDev(cost, { fillCache = false } = {}) {
+function withFree(slots, free = []) {
+  const filled = { ...slots };
+  for (const slot of free) filled[slot] ??= 0;
+  return filled;
+}
+
+function readModelsDev(cost, { free } = {}) {
   const invalid = [];
   const pick = (src, prefix) => {
     const slots = {};
@@ -173,10 +179,7 @@ function readModelsDev(cost, { fillCache = false } = {}) {
     }
     return slots;
   };
-  const complete = (slots) => {
-    if (!fillCache) return slots;
-    return { ...slots, cacheRead: slots.cacheRead ?? 0, write: slots.write ?? 0 };
-  };
+  const complete = (slots) => withFree(slots, free);
   const base = complete(pick(cost, 'cost.'));
   // A tier size outside the catalog's bands could never be applied, so it is left out rather than
   // making the whole entry invalid.

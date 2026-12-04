@@ -157,7 +157,7 @@ The first open after updating from 1.1.0 reads everything once, like a first ins
 
 Your transcripts stay on your machines. The plugin makes no network requests of its own, with two exceptions you start yourself: the SSH connections you add, and **Sync prices**, which downloads the public price lists from `raw.githubusercontent.com` (LiteLLM) and `models.dev` when you click it. Nothing about your usage is sent with those requests.
 
-**What it reads:** your Claude Code and Codex transcripts, including Codex's compressed `.jsonl.zst` files, your local OpenCode SQLite database, and Antigravity's conversation databases (`~/.gemini/antigravity`, `~/.gemini/antigravity-cli` and each Orca Antigravity chat home, opened read-only). Breakdown does not read OpenCode yet, so its spend shows under **Not analysed**.
+**What it reads:** your Claude Code and Codex transcripts, including Codex's compressed `.jsonl.zst` files, your local OpenCode SQLite database, and Antigravity's conversation databases (`~/.gemini/antigravity`, `~/.gemini/antigravity-cli` and each Orca Antigravity chat home, opened read-only). Breakdown does not read OpenCode or Antigravity yet, so their spend shows under **Not analysed**.
 
 **What it keeps** in its cache folder, so later opens are fast:
 

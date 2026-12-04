@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fsp from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { providerLabel } from '../src/core/provider-names.mjs';
 import { buildExplainPrompt } from '../src/core/breakdown/explain.mjs';
@@ -9,74 +8,9 @@ import { PROVIDER_COLORS, providerColor } from '../src/panel/charts.mjs';
 import { createAntigravitySource } from '../src/node/antigravity-source.mjs';
 import { createScanner } from '../src/node/scan.mjs';
 import { inScope } from '../src/core/filters.mjs';
+import { DatabaseSync, T0, createConversation, createSummaries, genBlob, sqliteTest, stepMetadata, temp } from './antigravity-fixtures.mjs';
 
-let DatabaseSync = null;
-try {
-  ({ DatabaseSync } = await import('node:sqlite'));
-} catch {}
-const sqliteTest = DatabaseSync
-  ? test
-  : (name, fn) => test(name, { skip: 'node:sqlite unavailable' }, fn);
-
-// Hand-encoded protobuf, as the Antigravity IDE writes it: tag = (field << 3) | wire type.
-const varint = (n) => {
-  const out = [];
-  let v = BigInt(n);
-  while (v > 0x7fn) {
-    out.push(Number(v & 0x7fn) | 0x80);
-    v >>= 7n;
-  }
-  out.push(Number(v));
-  return Buffer.from(out);
-};
-const tag = (field, wire) => varint((field << 3) | wire);
-const num = (field, value) => Buffer.concat([tag(field, 0), varint(value)]);
-const len = (field, payload) => {
-  const buf = typeof payload === 'string' ? Buffer.from(payload, 'utf8') : payload;
-  return Buffer.concat([tag(field, 2), varint(buf.length), buf]);
-};
-const pair = (key, value) => len(20, Buffer.concat([len(1, key), len(2, value)]));
-
-// A gen_metadata blob: G.1 = M, M.4 = usage, M.19 = base model, M.20 = key/value pairs.
-function genBlob({ stepIndex, model = 'gemini-4-carbon', input, output, cacheRead, thinking, response, extra = [] }) {
-  const usage = Buffer.concat([
-    ...(input === undefined ? [] : [num(2, input)]),
-    ...(output === undefined ? [] : [num(3, output)]),
-    ...(cacheRead === undefined ? [] : [num(5, cacheRead)]),
-    ...(thinking === undefined ? [] : [num(9, thinking)]),
-    ...(response === undefined ? [] : [num(10, response)]),
-  ]);
-  const message = Buffer.concat([
-    len(4, usage),
-    ...(model === null ? [] : [len(19, model)]),
-    ...(stepIndex === undefined ? [] : [pair('last_step_index', String(stepIndex))]),
-    ...extra,
-  ]);
-  return len(1, message);
-}
-
-// A step's metadata: field 1 = creation timestamp { 1: seconds, 2: nanos }.
-const stepMetadata = (ms) => len(1, Buffer.concat([num(1, Math.floor(ms / 1000)), num(2, (ms % 1000) * 1_000_000)]));
-
-function createConversation(file, { turns = [], steps = [] } = {}) {
-  const db = new DatabaseSync(file);
-  db.exec(`
-    CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob, size integer NOT NULL DEFAULT 0);
-    CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, status integer NOT NULL DEFAULT 0, metadata blob);
-  `);
-  turns.forEach((data, idx) => db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(idx, data));
-  for (const step of steps) db.prepare('INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, 15, 3, ?)').run(step.idx, stepMetadata(step.ms));
-  db.close();
-}
-
-const T0 = Date.UTC(2026, 10, 20, 9, 30, 0, 250);
 const ID = '11111111-2222-3333-4444-555555555555';
-
-async function temp(t) {
-  const base = await fsp.realpath(await fsp.mkdtemp(path.join(os.tmpdir(), 'usage-antigravity-')));
-  t.after(() => fsp.rm(base, { recursive: true, force: true }));
-  return base;
-}
 
 async function ideFolder(base) {
   const dir = path.join(base, '.gemini', 'antigravity');
@@ -298,17 +232,6 @@ sqliteTest('encrypted .pb conversations are counted on the source status and add
   assert.match(folder.message, /2 .*encrypted.*can't be read/);
   assert.equal(result.errors, 0);
 });
-
-// The IDE's `conversation_summaries.db` sits in the data folder, next to `conversations/`.
-function createSummaries(file, rows) {
-  const db = new DatabaseSync(file);
-  db.exec(`CREATE TABLE conversation_summaries(conversation_id text PRIMARY KEY, workspace_uris text NOT NULL, last_modified_time text NOT NULL DEFAULT '', last_user_input_time text NOT NULL DEFAULT '', parent_conversation_id text NOT NULL DEFAULT '', nesting_depth integer NOT NULL DEFAULT 0)`);
-  for (const row of rows) {
-    const uris = typeof row.uris === 'string' ? row.uris : JSON.stringify(row.uris ?? []);
-    db.prepare('INSERT INTO conversation_summaries (conversation_id, workspace_uris, parent_conversation_id, nesting_depth) VALUES (?, ?, ?, ?)').run(row.id, uris, row.parent ?? '', row.depth ?? 0);
-  }
-  db.close();
-}
 
 const ROOT = 'aaaaaaaa-0000-0000-0000-000000000001';
 const CHILD = 'bbbbbbbb-0000-0000-0000-000000000002';
@@ -602,14 +525,14 @@ sqliteTest('turning the folder off and on again reads only the conversations tha
   assert.deepEqual(inputs(await scanner.scan()), [10, 20]);
 
   scanner.setExtraRoots({ disabled: [dir] });
-  assert.equal((await scanner.scan({ force: true })).records.length, 0);
+  assert.equal((await scanner.scan()).records.length, 0);
 
   await fsp.writeFile(a, 'not a database');
   addTurn(b, { input: 7 });
   await later(b);
 
   scanner.setExtraRoots({ disabled: [] });
-  const on = await scanner.scan({ force: true });
+  const on = await scanner.scan();
   assert.equal(on.errors, 0, 'the unchanged conversation was not opened');
   assert.deepEqual(inputs(on), [7, 10, 20]);
   await scanner.flush();
@@ -646,4 +569,162 @@ sqliteTest('without an Antigravity folder the cache file is never opened', async
   await scanner.flush();
   assert.equal(reads.some((file) => file.includes('antigravity-cache')), false);
   assert.equal(await fsp.readFile(antigravityCachePath(base), 'utf8'), '{}', 'and it is not rewritten either');
+});
+
+// A source over the temp home whose database opens are counted.
+function countingSource(base, options = {}) {
+  const opens = [];
+  const source = createAntigravitySource({
+    home: base,
+    env: { HOME: base },
+    sqlite: async () =>
+      class extends DatabaseSync {
+        constructor(file, ...rest) {
+          super(file, ...rest);
+          opens.push(file);
+        }
+      },
+    ...options,
+  });
+  return { source, opens };
+}
+
+const unreadable = Buffer.from([0x0a, 0xff]);
+
+sqliteTest('a conversation that starts to drift loses its turns, is not opened again while unchanged, and still warns', async (t) => {
+  const base = await temp(t);
+  const dir = await ideFolder(base);
+  goodConversation(dir, ID);
+  const file = path.join(dir, 'conversations', `${ID}.db`);
+  const { source, opens } = countingSource(base);
+  assert.equal((await source.scan()).sources[0].table.length, 1);
+
+  await fsp.rm(file);
+  createConversation(file, { turns: [unreadable] });
+  await later(file);
+  const drifted = await source.scan();
+  assert.equal(drifted.sources.length, 0, 'the stale turns are gone');
+  assert.equal(drifted.changed, true);
+  assert.equal(drifted.folders[0].state, 'warning');
+
+  const opened = opens.length;
+  const again = await source.scan();
+  assert.equal(opens.length, opened, 'the unchanged drifting database is not opened again');
+  assert.equal(again.changed, false);
+  assert.equal(again.sources.length, 0);
+  assert.equal(again.folders[0].state, 'warning');
+  assert.equal(again.folders[0].message, 'Some Antigravity data could not be read');
+
+  await fsp.rm(file);
+  goodConversation(dir, ID, 33);
+  await later(file);
+  const repaired = await source.scan();
+  assert.equal(repaired.folders[0].state, 'ok');
+  assert.equal(repaired.sources[0].table.length, 1);
+});
+
+sqliteTest('force reads every conversation again, a plain rescan does not', async (t) => {
+  const base = await temp(t);
+  const dir = await ideFolder(base);
+  goodConversation(dir, ID);
+  const { source, opens } = countingSource(base);
+  await source.scan();
+  await source.scan();
+  assert.equal(opens.length, 1);
+  await source.scan({ force: true });
+  assert.equal(opens.length, 2);
+});
+
+sqliteTest('force also tries a conversation that drifted again', async (t) => {
+  const base = await temp(t);
+  const dir = await ideFolder(base);
+  createConversation(path.join(dir, 'conversations', `${ID}.db`), { turns: [unreadable] });
+  const { source, opens } = countingSource(base);
+  await source.scan();
+  await source.scan();
+  assert.equal(opens.length, 1);
+  await source.scan({ force: true });
+  assert.equal(opens.length, 2);
+});
+
+sqliteTest('a blob without the usage structure is drift, a call with zero usage is only in progress', async (t) => {
+  const base = await temp(t);
+  const dir = await ideFolder(base);
+  goodConversation(dir, ID);
+  const steps = [{ idx: 1, ms: T0 }];
+  createConversation(path.join(dir, 'conversations', `${ID2}.db`), {
+    turns: [genBlob({ stepIndex: 0, input: 99, output: 5 }), genBlob({ stepIndex: 0, input: 99, output: 5, wrapper: false })],
+    steps,
+  });
+  createConversation(path.join(dir, 'conversations', `${ID3}.db`), {
+    turns: [genBlob({ stepIndex: 0, input: 99, output: 5 }), genBlob({ stepIndex: 0, input: 99, output: 5, usage: false })],
+    steps,
+  });
+  const progress = '44444444-2222-3333-4444-555555555555';
+  createConversation(path.join(dir, 'conversations', `${progress}.db`), {
+    turns: [genBlob({ stepIndex: 0, input: 7, output: 1 }), genBlob({ stepIndex: 5, model: null })],
+    steps,
+  });
+
+  const result = await scannerFor(base).scan();
+  assert.deepEqual(inputs(result), [7, 10]);
+  const folder = antigravityFolder(result);
+  assert.equal(folder.state, 'warning');
+  assert.equal(folder.message, 'Some Antigravity data could not be read');
+  assert.equal(result.errors, 0);
+});
+
+sqliteTest('a source whose last folder disappears drops its cached conversations', async (t) => {
+  const base = await temp(t);
+  const dir = await ideFolder(base);
+  goodConversation(dir, ID);
+  const cacheFile = path.join(base, 'cache', 'antigravity.json');
+  const { source } = countingSource(base, { cacheFile });
+  await source.scan();
+  await source.flush();
+  assert.deepEqual(Object.keys(JSON.parse(await fsp.readFile(cacheFile, 'utf8')).dbs), [path.join(dir, 'conversations', `${ID}.db`)]);
+
+  await fsp.rm(dir, { recursive: true });
+  const gone = await source.scan();
+  assert.equal(gone.changed, true);
+  assert.deepEqual(gone.sources, []);
+  await source.flush();
+  assert.deepEqual(JSON.parse(await fsp.readFile(cacheFile, 'utf8')).dbs, {});
+});
+
+sqliteTest('database read errors are counted apart from transcript file errors', async (t) => {
+  const base = await temp(t);
+  const dir = await ideFolder(base);
+  goodConversation(dir, ID);
+  const fs = {
+    ...fsp,
+    stat: async (file) => {
+      if (file.endsWith('.db')) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+      return fsp.stat(file);
+    },
+  };
+  const result = await scannerFor(base, { fs }).scan();
+  assert.equal(result.errors, 1);
+  assert.equal(result.databaseErrors, 1);
+});
+
+sqliteTest('the scanner passes the encrypted conversation count on in the folder status', async (t) => {
+  const base = await temp(t);
+  const dir = await ideFolder(base);
+  goodConversation(dir, ID);
+  await fsp.writeFile(path.join(dir, 'conversations', `${ID2}.pb`), 'encrypted');
+  assert.equal(antigravityFolder(await scannerFor(base).scan()).encrypted, 1);
+});
+
+sqliteTest('the encrypted conversation count is a field of the folder status, not only words in its message', async (t) => {
+  const base = await temp(t);
+  const dir = await ideFolder(base);
+  goodConversation(dir, ID);
+  await fsp.writeFile(path.join(dir, 'conversations', `${ID2}.pb`), 'encrypted');
+  await fsp.writeFile(path.join(dir, 'conversations', `${ID3}.pb`), 'encrypted');
+  const { source } = countingSource(base);
+  const [folder] = (await source.scan()).folders;
+  assert.equal(folder.encrypted, 2);
+  const { source: clean } = countingSource(await temp(t));
+  assert.equal((await clean.scan()).folders.length, 0);
 });
