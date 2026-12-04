@@ -692,6 +692,30 @@ sqliteTest('a source whose last folder disappears drops its cached conversations
   assert.deepEqual(JSON.parse(await fsp.readFile(cacheFile, 'utf8')).dbs, {});
 });
 
+sqliteTest('database read errors are counted apart from transcript file errors', async (t) => {
+  const base = await temp(t);
+  const dir = await ideFolder(base);
+  goodConversation(dir, ID);
+  const fs = {
+    ...fsp,
+    stat: async (file) => {
+      if (file.endsWith('.db')) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+      return fsp.stat(file);
+    },
+  };
+  const result = await scannerFor(base, { fs }).scan();
+  assert.equal(result.errors, 1);
+  assert.equal(result.databaseErrors, 1);
+});
+
+sqliteTest('the scanner passes the encrypted conversation count on in the folder status', async (t) => {
+  const base = await temp(t);
+  const dir = await ideFolder(base);
+  goodConversation(dir, ID);
+  await fsp.writeFile(path.join(dir, 'conversations', `${ID2}.pb`), 'encrypted');
+  assert.equal(antigravityFolder(await scannerFor(base).scan()).encrypted, 1);
+});
+
 sqliteTest('the encrypted conversation count is a field of the folder status, not only words in its message', async (t) => {
   const base = await temp(t);
   const dir = await ideFolder(base);

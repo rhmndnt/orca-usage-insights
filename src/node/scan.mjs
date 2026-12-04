@@ -163,9 +163,11 @@ export function createScanner({
       refreshFile(run, file, stats.get(file.path)).catch((error) => countFileError(run, file.path, error)),
     );
     const dbRuns = [];
+    let databaseErrors = 0;
     for (const source of databases) {
       const dbRun = await source.scan({ force, disabled: folderSpecs.disabled });
       run.errors += dbRun.errors;
+      databaseErrors += dbRun.errors;
       if (dbRun.changed) run.changed = true;
       dbRuns.push(dbRun);
     }
@@ -207,6 +209,7 @@ export function createScanner({
       names,
       files: found.length + dbRuns.reduce((sum, dbRun) => sum + dbRun.files, 0),
       errors: run.errors,
+      databaseErrors, // the part of errors that came from database sources, not transcript files
       changed: run.changed,
       folders: statuses,
       skipped: run.skipped,
@@ -491,8 +494,8 @@ function listOfStrings(value) {
   return Array.isArray(value) ? value.filter((item) => typeof item === 'string' && item !== '') : [];
 }
 
-function publicFolder({ path, kind, source, state, files, records, latestRecordAt, message }) {
-  return { path, kind, source, state, files, records, latestRecordAt, ...(message ? { message } : {}) };
+function publicFolder({ path, kind, source, state, files, records, latestRecordAt, message, encrypted }) {
+  return { path, kind, source, state, files, records, latestRecordAt, ...(message ? { message } : {}), ...(encrypted ? { encrypted } : {}) };
 }
 
 
