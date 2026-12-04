@@ -56,7 +56,7 @@ One **Filters** menu narrows it down: only sessions that ran in an Orca worktree
   </tr>
 </table>
 
-Cost is an estimate at list API prices, so it's what the same tokens would cost on the API, not your bill. Claude, OpenAI and OpenCode models are priced, per exact model, with long-prompt tiers and 1-hour cache writes ([more below](#prices)). OpenCode model names keep their channel (`opencode/` for Console, `opencode-go/` for Go), since the same model can cost different amounts on each. A model with no price counts toward tokens, and its cost shows as `+`.
+Cost is an estimate at list API prices, so it's what the same tokens would cost on the API, not your bill. Claude, OpenAI, Gemini and OpenCode models are priced, per exact model, with long-prompt tiers and 1-hour cache writes ([more below](#prices)). OpenCode model names keep their channel (`opencode/` for Console, `opencode-go/` for Go), since the same model can cost different amounts on each. A model with no price counts toward tokens, and its cost shows as `+`.
 
 ## Breakdown
 
@@ -108,7 +108,7 @@ Prices are USD per million tokens:
 }
 ```
 
-The first entry changes one price of a known model, the second adds a new model, and the alias prices a model name as another. A new model needs its `provider` unless its name starts with `claude-`: `anthropic` splits cache writes into `5m` and `1h`, and every other provider (including `openai`, the default) takes one `default` rate. Use an `opencode/` or `opencode-go/` name to set a channel price. Your file always wins over the bundled and synced prices, and Sync, Undo and Reset never change it. The panel picks up edits on the next refresh and lists any line it couldn't use.
+The first entry changes one price of a known model, the second adds a new model, and the alias prices a model name as another. A new model needs its `provider` unless its name starts with `claude-` or `gemini-` (a Gemini code name the list doesn't know stays unpriced until you alias it to a priced one): `anthropic` splits cache writes into `5m` and `1h`, and every other provider (including `openai`, the default) takes one `default` rate. Use an `opencode/` or `opencode-go/` name to set a channel price. Your file always wins over the bundled and synced prices, and Sync, Undo and Reset never change it. The panel picks up edits on the next refresh and lists any line it couldn't use.
 
 ## More machines and folders
 
