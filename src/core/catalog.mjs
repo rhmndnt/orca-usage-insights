@@ -8,7 +8,13 @@ export { normalizeModelId } from './price-sources.mjs';
 
 // How each price vendor bills cache writes. 'split' prices 5-minute and 1-hour writes apart (Anthropic);
 // 'single' bills every write at the entry's one `default` rate. A new vendor is added here with its rule.
-const CACHE_WRITES = Object.freeze({ anthropic: 'split', openai: 'single', opencode: 'single', 'opencode-go': 'single' });
+const CACHE_WRITES = Object.freeze({
+  anthropic: 'split',
+  openai: 'single',
+  opencode: 'single',
+  'opencode-go': 'single',
+  google: 'single',
+});
 const PROVIDERS = Object.keys(CACHE_WRITES);
 const SOURCES = ['litellm', 'manual', 'user'];
 const ENTRY_FIELDS = ['provider', 'aliases', 'input', 'output', 'cacheRead', 'cacheWrite', 'tiers', 'contextWindow', 'source', 'asOf'];
@@ -220,7 +226,7 @@ function baseEntry(id) {
   const channel = /^(opencode-go|opencode)\//.exec(id)?.[1];
   return {
     id,
-    provider: id.startsWith('claude-') ? 'anthropic' : channel ?? 'openai',
+    provider: id.startsWith('claude-') ? 'anthropic' : id.startsWith('gemini-') ? 'google' : channel ?? 'openai',
     aliases: [],
     cacheWrite: null,
     tiers: null,

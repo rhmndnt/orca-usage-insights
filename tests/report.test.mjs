@@ -478,17 +478,17 @@ test('unpricedModels lists unpriced models by tokens, ties by name, in range onl
 test('prices names the default catalog version and its newest price date', () => {
   const r = build([]);
   assert.match(r.prices.version, /^[0-9a-f]{8}$/);
-  assert.equal(r.prices.asOf, '2026-11-18');
+  assert.equal(r.prices.asOf, BUNDLED.map((entry) => entry.asOf).sort().at(-1));
 });
 
 test('a catalog option prices every record and the report names that catalog', () => {
-  const catalog = buildCatalog(BUNDLED, null, { asOf: '2026-12-01', models: { 'claude-opus-5-5': { input: 1 } } });
+  const catalog = buildCatalog(BUNDLED, null, { asOf: '2099-01-01', models: { 'claude-opus-5-5': { input: 1 } } });
   const r = build([rec(ago(0), { model: 'claude-opus-5-5', input: 1_000_000 })], '7d', { catalog });
   assert.equal(r.totals.costUsd, 1);
   assert.equal(r.today.costUsd, 1);
   assert.equal(r.prices.version, catalog.version);
   assert.notEqual(r.prices.version, build([]).prices.version);
-  assert.equal(r.prices.asOf, '2026-12-01');
+  assert.equal(r.prices.asOf, '2099-01-01');
 });
 
 test('cacheSavingsUsd uses the catalog it is given', () => {
