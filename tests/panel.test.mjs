@@ -489,9 +489,25 @@ test("T3 Code's Antigravity data folders are labelled as T3 Code, one per instan
   assert.match(html, /Antigravity · T3 Code · ff00aa11/)
 })
 
+test("Orca's terminal Antigravity sessions are labelled one per session", async () => {
+  const sessions = '/Users/neo/Library/Application Support/orca/agy-sessions'
+  const antigravity = (path) => ({ kind: 'folder', label: path, path, provider: 'antigravity', source: 'orca', state: 'ok', records: 5 })
+  const { get } = await mountPanel((input) => {
+    const report = sampleReport(input.range, input.includeCache)
+    report.sources = [report.sources[0],
+      antigravity(`${sessions}/22ff8bea814e73490a1e7c8504e0cfd8`),
+      antigravity(`${sessions}/a3a2b0efa1212fc3ca469e8809f34c99`),
+    ]
+    return report
+  })
+  const html = get('sources').innerHTML
+  assert.match(html, /Antigravity · Orca root · terminal 22ff8bea/)
+  assert.match(html, /Antigravity · Orca root · terminal a3a2b0ef/)
+})
+
 test('the footnote names every Antigravity place it reads', () => {
   const html = readFileSync(new URL('../panel/index.html', import.meta.url), 'utf8')
-  assert.match(html, /Antigravity IDE, CLI, Orca chat and T3 Code conversations/)
+  assert.match(html, /Antigravity IDE, CLI, Orca chat, Orca terminal and T3 Code conversations/)
 })
 
 test('an open filters menu stays within the resized viewport and leaves its footer reachable', async () => {
