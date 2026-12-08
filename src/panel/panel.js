@@ -223,6 +223,7 @@ function sourceLabel(source) {
   const type = { orca: 'Orca root', t3: 'T3 Code', default: 'Default', environment: 'Env root', extra: 'Folder' }[source.source] || 'Folder'
   let id = name
   if (source.provider === 'antigravity' && source.source === 't3') id = (parts.at(-2) || name).slice(0, 8)
+  else if (source.provider === 'antigravity' && source.source === 'orca' && parts.at(-2) === 'agy-sessions') id = `terminal ${name.slice(0, 8)}`
   else if (source.provider === 'antigravity') id = source.source === 'orca' ? parts.at(-2) || name : { antigravity: 'IDE', 'antigravity-cli': 'CLI' }[name] || name
   else if (source.source === 'orca') id = (name === 'home' ? parts.at(-2) || name : name).slice(0, 8)
   else if (name === 'home' || name === 'claude' || name === 'codex') id = parts.slice(-2).join('/')

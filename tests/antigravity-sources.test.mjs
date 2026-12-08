@@ -74,6 +74,30 @@ sqliteTest('each source is turned off on its own and the others stay counted', a
   assert.deepEqual(await states([]), { states: { [ide]: 'ok', [cli]: 'ok', [chat]: 'ok', [agy]: 'ok' }, turns: 4 });
 });
 
+// Orca runs Antigravity in a terminal (`agy`) with a data folder of its own per session:
+// `<Orca user data>/agy-sessions/<session>`, the conversations directly inside it, no `antigravity-acp`.
+const agySession = (base, session) => path.join(userData(base), 'agy-sessions', session);
+
+sqliteTest("each of Orca's terminal Antigravity sessions is a source, and can be turned off", async (t) => {
+  const base = await temp(t);
+  const chat = await dbFolder(orcaHome(base, 'antigravity-chat'), ['77777777-0000-0000-0000-000000000001']);
+  const first = await dbFolder(agySession(base, '22ff8bea814e73490a1e7c8504e0cfd8'), ['88888888-0000-0000-0000-000000000001', '88888888-0000-0000-0000-000000000002']);
+  const second = await dbFolder(agySession(base, 'a3a2b0efa1212fc3ca469e8809f34c99'), ['99999999-0000-0000-0000-000000000001']);
+  // A session that has not written a conversation yet is not a source.
+  await fsp.mkdir(path.join(agySession(base, '0000empty0000000'), 'conversations'), { recursive: true });
+  const scanner = scannerFor(base);
+
+  const run = await scanner.scan();
+  assert.deepEqual(summary(antigravityFolders(run)), [[chat, 'ok', 1, 1], [first, 'ok', 2, 2], [second, 'ok', 1, 1]]);
+  assert.deepEqual(antigravityFolders(run).map((f) => f.source), ['orca', 'orca', 'orca']);
+  assert.equal(run.records.length, 4);
+
+  scanner.setExtraRoots({ disabled: [first] });
+  const off = await scanner.scan({ force: true });
+  assert.deepEqual(Object.fromEntries(antigravityFolders(off).map((f) => [f.path, f.state])), { [chat]: 'ok', [first]: 'off', [second]: 'ok' });
+  assert.equal(off.records.length, 2);
+});
+
 // T3 Code runs Antigravity with a data folder of its own per T3 Code instance:
 // `~/.t3/userdata/providers/antigravity/<instance>/antigravity-acp`.
 const t3Home = (base, instance) => path.join(base, '.t3', 'userdata', 'providers', 'antigravity', instance, 'antigravity-acp');
